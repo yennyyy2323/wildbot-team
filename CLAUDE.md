@@ -55,6 +55,21 @@
 - 組員設定步驟見 wildbot_workspace/team/README.md。
 
 ## 已實測確認的參數（測試後填寫）
-- 輪速 500 = ? m/s；turn>0 = ? 轉向
-- LiDAR 角度 0 = ?；角度增加方向 = ?
-- 手臂 axis1/axis2/gripper 正方向 = ?
+來源：2026-12-02 真實 Unity，Task2_3_BridgeDoor，check_robot（logs/20261202_233059_check_robot）。
+- 前進：指令 0.2 m/s × 2 秒，實際 0.381 m（95%）；odom 位置誤差 0.4 cm。laser 前方 = 前進方向（差 0.0°）。
+- 轉向方向：robot.py 的 angular > 0 = 左轉（逆時針），方向正確。
+- **odom 的 yaw 是「指令累加」，不是量測值**（StandaloneCarKeyboardControl.cs 遠端轉向分支：
+  每步把指令角度加進 odometryRotation，再 TeleportRoot）。被牆擋住、物理把車推回去時，
+  odom yaw 仍照指令增加 → 會跟實際朝向不一致（實測：odom 57.3°、實際 38.9°）。
+  odom 的「位置」才是用實際物理速度積分。
+- **遠端轉向的轉軸不在車子中心**：繞 rootBody.transform.position（模型原點）轉，
+  位置在 laser 右側約 0.29 m（前後幾乎對齊，用 debug 真實位置反推；鍵盤 J/L 才是繞質心）。
+  原地轉時整台車繞右側的點掃一圈，laser 會位移約 0.2～0.3 m。
+  （check_robot 的轉向測試會列出每次推算的轉軸位置，可再確認。）
+- **起點貼牆，要先前進再轉**：Task2_3_BridgeDoor 起點 laser 右側 0.36 m、後方 0.44 m
+  （車身大多在 laser 後方），直接原地轉會掃到牆，轉向只有指令的 68%。
+- 轉向一定要用 LiDAR / 相機做閉迴路，不能只靠時間或 odom yaw；轉之前先檢查四周淨空。
+- **相機畫面是車子前方（夾爪那一側），但下方中央約 1/3 被夾爪遮住**，辨識時要遮掉這一塊。
+  Play 剛開始手臂可能還在晃，拍照前先等 1～2 秒。
+- LiDAR：180 條、間隔 2°、0.05～10 m；Unity 原始角度右正，robot.py 已轉成左正（0° = 前方）。
+- 手臂（模擬）：預設 30/150/50，5 秒後誤差約 1.2°。各軸正方向：?（待測）

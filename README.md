@@ -14,6 +14,8 @@
 | `config/sim.yaml` | Unity 模擬用的參數（port、速度上限、手臂範圍…） |
 | `config/real.yaml` | 實體車用的參數（尚未完成，TODO） |
 | `check_robot.py` | 自動檢查：連線、相機、LiDAR、前進、轉向、手臂 |
+| `rosbridge.py` | 實機用的 rosbridge 客戶端（含 `--dry-run` 用的假連線） |
+| `field/` | 現場（實機）腳本：`check_real.py`、`calibrate.py`、`collect_data.py`，以及 `CHECKLIST.md` |
 | `CLAUDE.md` | 專案規則與 Claude Code 工作說明 |
 | `logs/` | 每次執行的紀錄（自動產生，不進 git） |
 
