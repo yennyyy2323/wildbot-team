@@ -1,39 +1,81 @@
 # =============================================================
-# WildBot 實體機器設定檔（RealBackend 用）
-# ⚠ RealBackend 尚未實作，這裡先記錄已知資訊，數值都要對照手冊再確認。
+# WildBot 實體機器設定檔（RealBackend 用，透過 rosbridge 連 ROS 2）
+# ⚠ 標「待現場確認」的都是從手冊整理的，到現場用 Foxglove / ros2 topic 確認後再改。
+#   現場只要改這個檔案，不用改程式。
 # =============================================================
 
 backend: real
 
-# TODO: 實機 rosbridge 的位址（比賽現場確認）
-rosbridge_url: ws://192.168.0.100:9090
+rosbridge:
+  ip: 192.168.0.100              # 待現場確認：機器人 IP（也可以用 --ip 指定）
+  port: 9090                     # 待現場確認：rosbridge 預設 9090
+  connect_wait_seconds: 30       # wait_ready() 最多等多久
+  connect_timeout_seconds: 3     # 每次嘗試連線的 timeout
+  retry_seconds: 2               # 斷線後多久重試
 
-topics:
-  cmd_vel: /base_controller/cmd_vel                  # geometry_msgs/TwistStamped
-  arm: /arm_controller/joint_trajectory              # trajectory_msgs/JointTrajectory
-  camera: /camera/color/image_raw/compressed         # sensor_msgs/CompressedImage
-  scan: /scan                                        # sensor_msgs/LaserScan
+topics:                          # 待現場確認（ros2 topic list）
+  cmd_vel: /base_controller/cmd_vel
+  arm: /arm_controller/joint_trajectory
+  camera: /camera/color/image_raw/compressed
+  scan: /scan
+  joint_states: /joint_states    # 待現場確認：讀手臂實際角度用；沒有這個 topic 就改成空字串 ""
 
+types:                           # 待現場確認（ros2 topic info <topic>）
+  cmd_vel: geometry_msgs/msg/TwistStamped     # 若實機用 Twist，改成 geometry_msgs/msg/Twist 即可
+  arm: trajectory_msgs/msg/JointTrajectory
+  camera: sensor_msgs/msg/CompressedImage
+  scan: sensor_msgs/msg/LaserScan
+  joint_states: sensor_msgs/msg/JointState
+
+# ---------------- 輪子 ----------------
 drive:
-  max_linear_mps: 0.2            # TODO: 實機安全速度，對照手冊
+  max_linear_mps: 0.2            # 待現場確認：實機安全速度上限（Robot.drive 會夾到這個值）
   max_angular_radps: 0.8
-  send_rate_hz: 20
-  hold_seconds: 0.5
+  send_rate_hz: 20               # cmd_vel 發布頻率
+  hold_seconds: 0.5              # 看門狗：drive() 之後這麼久沒更新 → 送零速
+  zero_burst_seconds: 0.5        # 停車後持續送零速多久
+  linear_sign: 1                 # 待現場確認：linear.x > 0 是否朝夾爪 / 相機方向；相反就改 -1
+  angular_sign: 1                # 待現場確認：angular.z > 0 是否左轉；相反就改 -1
+  frame_id: base_link            # 待現場確認
+  stamp_mode: zero               # zero = 時間戳填 0（控制器用自己的時間，避免時鐘不同步）；now = 用筆電時間
 
+# ---------------- 相機 ----------------
+camera:
+  request_timeout_seconds: 5
+  throttle_ms: 200               # rosbridge 最多每 200 ms 送一張，避免網路塞車
+
+# ---------------- LiDAR ----------------
+lidar:
+  request_timeout_seconds: 5
+  throttle_ms: 100
+  angle_offset_deg: 0            # 待現場確認：LaserScan 0° 跟「夾爪方向」差幾度（例如 180）
+  reverse: false                 # 待現場確認：角度是否右正（ROS 標準是左正 → false）
+
+# ---------------- 手臂 ----------------
+# 實機角度是「絕對角度」（度），跟模擬器的「偏移」不同！
 arm:
-  # TODO: JointTrajectory 的 joint_names 要對照手冊
-  joint_names: [arm_1, arm_2, gripper]
-  # 實機角度範圍（度），使用者提供，待對照手冊確認
-  # axis1 = arm_1, axis2 = arm_2
+  joint_names: [arm_1_joint, arm_2_joint, gripper_joint]   # 待現場確認
+  # ⚠ 控制器吃的角度單位：必須明確填 deg 或 rad，程式不給預設值，沒填就拒絕所有手臂指令。
+  #   填錯的後果：控制器吃度、我們送 rad → 168° 變 2.93，可能燒壞夾爪。
+  #   第一個手臂指令前還會讀 /joint_states 比對數值大小，不符也會拒絕。
+  # 來源：手冊第 25 頁格式寫 positions(rad)；第 26 頁範例 positions: [1.0, 1.0, 3.0]
+  #       （= 57° / 57° / 172°，都在下面的限制內，互相吻合）→ rad
+  command_unit: rad
+  # time_from_start（秒）：多久走到目標角度，越大越慢越安全。
+  # 來源：手冊第 26 頁範例 time_from_start: {sec: 1}。
+  # 現場腳本（check_real / calibrate）預設用 --arm-seconds 3 覆蓋，第一次測試慢一點。
+  move_seconds: 1.0
+  settle_seconds: 0.5            # 送出後再多等多久才讀實際角度
+  # 安全限制（度，在換算成 rad 之前檢查）：超出就「拒絕」整個指令並報錯，不會自動修正。
+  # 來源：手冊第 24 頁。
   limits:
-    axis1: [30, 210]
-    axis2: [0, 240]
-    gripper: [168, 240]
-  default:
-    axis1: 120                   # TODO: 實機預設姿勢
-    axis2: 120
-    gripper: 200
+    axis1: [30, 210]             # arm_1_joint
+    axis2: [0, 240]              # arm_2_joint
+    gripper: [168, 240]          # gripper_joint：240 = 全開，168 = 接近闔起，⚠ 小於 168 會燒掉
+  # 預設姿勢：待現場確認後再填。沒填的話 set_arm() 三個值都要自己給，arm_home() 不能用。
+  default: null
 
+# ---------------- Log 與存檔 ----------------
 log:
   dir: logs
   level: INFO

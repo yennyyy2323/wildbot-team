@@ -9,12 +9,14 @@ ws://127.0.0.1:9090~9093，所以 Python 這邊要當「伺服器」。
   會建立新連線，我們就用新的取代舊的，不需要重開 Python。
   （如果不一直接受，Unity 的主執行緒會卡在連線握手上。）
 - WsConnection 包一條連線，負責收發 WebSocket 文字訊息。
+- ws_connect() 是「客戶端」版本，給實機 rosbridge 用（實機上 rosbridge 是伺服器）。
 """
 
 import base64
 import hashlib
 import json
 import logging
+import os
 import select
 import socket
 import struct
@@ -35,7 +37,7 @@ def _recv_exact(sock, count):
     while len(data) < count:
         chunk = sock.recv(count - len(data))
         if not chunk:
-            raise WebSocketClosed("Unity 斷線了")
+            raise WebSocketClosed("連線被對方中斷（Unity 停止 Play 或 rosbridge 關閉）")
         data.extend(chunk)
     return bytes(data)
 
@@ -73,13 +75,56 @@ def _server_handshake(sock, timeout=5.0):
                   f"Sec-WebSocket-Accept: {accept}\r\n\r\n").encode("ascii"))
 
 
+def ws_connect(url, name, timeout=3.0):
+    """當「客戶端」連到 ws://host:port/path（實機的 rosbridge 用），回傳 WsConnection。
+
+    跟模擬器相反：實機上 rosbridge 是伺服器，我們主動連過去。
+    """
+    if not url.startswith("ws://"):
+        raise ValueError(f"只支援 ws:// 網址：{url}")
+    rest = url[len("ws://"):]
+    hostport, _, path = rest.partition("/")
+    host, _, port = hostport.partition(":")
+    port = int(port or 80)
+    path = "/" + path
+    sock = socket.create_connection((host, port), timeout=timeout)
+    try:
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        key = base64.b64encode(os.urandom(16)).decode("ascii")
+        sock.sendall((f"GET {path} HTTP/1.1\r\nHost: {hostport}\r\n"
+                      "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                      f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n").encode("ascii"))
+        # 一次讀 1 byte 直到標頭結束，避免把握手後的 WebSocket 資料也讀走
+        data = bytearray()
+        while not data.endswith(b"\r\n\r\n"):
+            chunk = sock.recv(1)
+            if not chunk:
+                raise WebSocketClosed(f"{name}: 握手時伺服器斷線")
+            data.extend(chunk)
+            if len(data) > 16384:
+                raise ValueError(f"{name}: 握手回應太大")
+        lines = data.decode("latin1").split("\r\n")
+        if " 101 " not in lines[0] + " ":
+            raise ConnectionError(f"{name}: 伺服器拒絕 WebSocket 握手：{lines[0]}")
+        expected = base64.b64encode(hashlib.sha1((key + GUID).encode("ascii")).digest()).decode("ascii")
+        accept = next((l.split(":", 1)[1].strip() for l in lines
+                       if l.lower().startswith("sec-websocket-accept:")), None)
+        if accept != expected:
+            raise ConnectionError(f"{name}: Sec-WebSocket-Accept 不正確")
+    except BaseException:
+        sock.close()
+        raise
+    return WsConnection(sock, (host, port), name, client=True)
+
+
 class WsConnection:
     """一條已經握手完成的 WebSocket 連線（伺服器端）。"""
 
-    def __init__(self, sock, peer, name):
+    def __init__(self, sock, peer, name, client=False):
         self.sock = sock
         self.peer = peer
         self.name = name
+        self.client = client                 # True = 我們是客戶端（連實機 rosbridge），送出要加 mask
         self.closed = False
         self.connected_at = time.monotonic()
         self._send_lock = threading.Lock()   # 避免兩個執行緒同時送資料把封包弄亂
@@ -87,12 +132,18 @@ class WsConnection:
     # ---------- 送出 ----------
     def _send_frame(self, opcode, payload):
         length = len(payload)
+        mask_bit = 0x80 if self.client else 0x00
         if length < 126:
-            header = bytes((0x80 | opcode, length))
+            header = bytes((0x80 | opcode, mask_bit | length))
         elif length < 65536:
-            header = bytes((0x80 | opcode, 126)) + struct.pack("!H", length)
+            header = bytes((0x80 | opcode, mask_bit | 126)) + struct.pack("!H", length)
         else:
-            header = bytes((0x80 | opcode, 127)) + struct.pack("!Q", length)
+            header = bytes((0x80 | opcode, mask_bit | 127)) + struct.pack("!Q", length)
+        if self.client:
+            # WebSocket 規定：客戶端送出的資料一定要用隨機 4 bytes mask 做 XOR
+            mask = os.urandom(4)
+            header += mask
+            payload = _unmask(payload, mask)      # XOR 是對稱的，加 mask 跟解 mask 同一個函式
         with self._send_lock:
             self.sock.sendall(header + payload)   # 伺服器送出的資料不需要 mask
 
@@ -108,7 +159,7 @@ class WsConnection:
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise TimeoutError(f"{self.name}: 等待 Unity 回應逾時")
+                raise TimeoutError(f"{self.name}: 等待回應逾時")
             self.sock.settimeout(remaining)
             first, second = _recv_exact(self.sock, 2)
             final = bool(first & 0x80)
@@ -126,7 +177,7 @@ class WsConnection:
                 data = _unmask(data, mask)
             if opcode == 0x8:          # close
                 self.close()
-                raise WebSocketClosed(f"{self.name}: Unity 關閉連線（可能停止了 Play）")
+                raise WebSocketClosed(f"{self.name}: 對方關閉連線（Unity 停止 Play 或 rosbridge 關閉）")
             if opcode == 0x9:          # ping → 回 pong
                 self._send_frame(0xA, data)
                 continue

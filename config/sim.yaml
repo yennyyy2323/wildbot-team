@@ -53,7 +53,7 @@ arm:
     axis1: 30                    # (Unity) initialAxis1Degrees
     axis2: 150                   # (Unity) initialAxis2Degrees
     gripper: 50                  # (Unity) initialGripperDegrees
-  # 安全限制：超出範圍會被夾到邊界並印出警告
+  # 安全限制：超出範圍會「拒絕」整個指令並丟 ArmLimitError（不會自動修正）
   limits:
     axis1: [-150, 150]
     axis2: [-150, 150]
