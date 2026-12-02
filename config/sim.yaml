@@ -1,0 +1,69 @@
+# =============================================================
+# WildBot 模擬器（Unity）設定檔
+# robot.py 會讀這個檔案；要調整參數請改這裡，不要寫死在程式裡。
+# 註：數值後面標「(Unity)」的，是從 Assets/Scenes/Task*.unity
+#     讀到的場景設定，要跟 Unity 一致，除非場景改了否則不要動。
+# =============================================================
+
+backend: sim
+
+# Python 當 WebSocket 伺服器，Unity 會主動連進來
+host: 127.0.0.1
+ports:
+  wheel: 9090      # 輪子 /wheel_speed
+  camera: 9091     # 相機 /student/camera/image
+  lidar: 9092      # LiDAR /student/lidar/scan
+  arm: 9093        # 手臂 /student/arm/control
+
+# 等 Unity 連線的最長秒數（啟動時）
+connect_wait_seconds: 300
+# 執行中斷線後（例如重新按 Play），每次要資料時最多等幾秒重新連上
+reconnect_wait_seconds: 10
+
+# ---------------- 輪子 ----------------
+drive:
+  wheel_full_scale: 500          # (Unity) fullScaleWheelSpeed：輪速 500 = 全速
+  full_linear_speed_mps: 1.0     # (Unity) linearSpeed：全速 = 1.0 m/s
+  full_angular_speed_radps: 1.5  # (Unity) angularSpeed：全轉速 = 1.5 rad/s（約 86°/s）
+  unity_timeout_seconds: 0.5     # (Unity) remoteTimeoutSeconds：0.5 秒沒指令就停車（只做參考）
+  # 以下是我們自己的安全設定
+  max_linear_mps: 0.5            # drive() 的線速度上限
+  max_angular_radps: 1.0         # drive() 的角速度上限
+  send_rate_hz: 20               # 送輪速指令的頻率
+  hold_seconds: 1.0              # drive() 之後超過這麼久沒有新指令 → 自動停車（看門狗）
+  zero_burst_seconds: 0.5        # 停車後持續送零速多久，之後停止發送（讓鍵盤可以接手）
+
+# ---------------- 相機 ----------------
+camera:
+  request_timeout_seconds: 5
+
+# ---------------- LiDAR ----------------
+lidar:
+  request_timeout_seconds: 5
+  expected_ray_count: 180        # (Unity) rayCount
+  expected_min_range: 0.05       # (Unity) minRange，公尺
+  expected_max_range: 10.0       # (Unity) maxRange，公尺
+
+# ---------------- 手臂 ----------------
+# 角度是「相對於模型匯入姿勢」的偏移（度），不是絕對角度
+arm:
+  result_wait_seconds: 5         # (Unity) 手臂指令固定 5 秒後回傳結果；這段時間的新指令會被丟掉
+  result_timeout_seconds: 12     # 超過這麼久沒回傳就當作失敗
+  default:
+    axis1: 30                    # (Unity) initialAxis1Degrees
+    axis2: 150                   # (Unity) initialAxis2Degrees
+    gripper: 50                  # (Unity) initialGripperDegrees
+  # 安全限制：超出範圍會被夾到邊界並印出警告
+  limits:
+    axis1: [-150, 150]
+    axis2: [-150, 150]
+    gripper: [-150, 150]
+
+# ---------------- Log 與存檔 ----------------
+log:
+  dir: logs                      # 相對於 wildbot_workspace/team/
+  level: INFO                    # 終端機顯示等級：DEBUG / INFO / WARNING
+  save_images: true              # 每張相機畫面存成 jpg
+  save_scans: true               # 每次 LiDAR 掃描存成 json
+  image_every: 1                 # 每幾張存一張（1 = 全存）
+  scan_every: 1

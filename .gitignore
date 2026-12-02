@@ -1,0 +1,13 @@
+# 執行紀錄（相機影像、LiDAR 掃描、run.log），每個人自己的，不進 git
+logs/
+
+# Python 快取
+__pycache__/
+*.py[cod]
+
+# 虛擬環境（通常在專案根目錄，以防萬一）
+.venv/
+
+# 系統雜檔
+.DS_Store
+Thumbs.db

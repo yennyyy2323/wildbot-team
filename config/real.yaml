@@ -1,0 +1,43 @@
+# =============================================================
+# WildBot 實體機器設定檔（RealBackend 用）
+# ⚠ RealBackend 尚未實作，這裡先記錄已知資訊，數值都要對照手冊再確認。
+# =============================================================
+
+backend: real
+
+# TODO: 實機 rosbridge 的位址（比賽現場確認）
+rosbridge_url: ws://192.168.0.100:9090
+
+topics:
+  cmd_vel: /base_controller/cmd_vel                  # geometry_msgs/TwistStamped
+  arm: /arm_controller/joint_trajectory              # trajectory_msgs/JointTrajectory
+  camera: /camera/color/image_raw/compressed         # sensor_msgs/CompressedImage
+  scan: /scan                                        # sensor_msgs/LaserScan
+
+drive:
+  max_linear_mps: 0.2            # TODO: 實機安全速度，對照手冊
+  max_angular_radps: 0.8
+  send_rate_hz: 20
+  hold_seconds: 0.5
+
+arm:
+  # TODO: JointTrajectory 的 joint_names 要對照手冊
+  joint_names: [arm_1, arm_2, gripper]
+  # 實機角度範圍（度），使用者提供，待對照手冊確認
+  # axis1 = arm_1, axis2 = arm_2
+  limits:
+    axis1: [30, 210]
+    axis2: [0, 240]
+    gripper: [168, 240]
+  default:
+    axis1: 120                   # TODO: 實機預設姿勢
+    axis2: 120
+    gripper: 200
+
+log:
+  dir: logs
+  level: INFO
+  save_images: true
+  save_scans: true
+  image_every: 1
+  scan_every: 1
