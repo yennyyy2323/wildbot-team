@@ -3,6 +3,9 @@
 > 這份檔案放在 team repo（wildbot-team）裡，組員都有同一份。
 > 專案根目錄的 CLAUDE.md 只有一行 `@wildbot_workspace/team/CLAUDE.md`，指向這裡。
 > 以下路徑都是相對於「專案根目錄」（老師的 PhysicalAI_final_project）。
+> 專案目標、進度與優先順序（每次開始工作前先讀）：
+
+@GOALS.md
 
 ## 專案背景
 - Unity 2023.1.22f1 模擬 + 本機 Python，同一台電腦，透過 127.0.0.1 溝通。
