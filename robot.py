@@ -919,8 +919,8 @@ class Robot:
         self.backend.set_wheels_raw(lf, rf, lr, rr)
 
     # ---------- 相機 ----------
-    def get_image(self):
-        """拍一張照片，回傳 JPEG bytes，並依設定存到 log/images/。"""
+    def get_image(self, quiet=False):
+        """拍一張照片，回傳 JPEG bytes，並依設定存到 log/images/。quiet=True：終端機不印。"""
         start = time.monotonic()
         msg = self.backend.request_image()        # 統一格式 {"jpeg", "width", "height", "format"}
         jpeg = msg["jpeg"]
@@ -933,20 +933,22 @@ class Robot:
             path = self.run_dir / "images" / f"img_{self._image_count:04d}.jpg"
             path.write_bytes(jpeg)
             saved = f" → {path.name}"
-        self.log.info("相機 #%d %sx%s %d bytes 耗時 %.3f 秒%s", self._image_count,
+        (self.log.debug if quiet else self.log.info)("相機 #%d %sx%s %d bytes 耗時 %.3f 秒%s", self._image_count,
                       msg.get("width"), msg.get("height"), len(jpeg), latency, saved)
         return jpeg
 
-    def get_image_array(self):
+    def get_image_array(self, quiet=False):
         """拍一張照片並解碼成 numpy 陣列（OpenCV 的 BGR 格式，shape = (高, 寬, 3)）。"""
         import cv2
         import numpy as np
-        jpeg = self.get_image()
+        jpeg = self.get_image(quiet=quiet)
         return cv2.imdecode(np.frombuffer(jpeg, dtype=np.uint8), cv2.IMREAD_COLOR)
 
     # ---------- LiDAR ----------
-    def get_lidar(self):
-        """掃描一次，回傳 LidarScan（已轉成左正），並依設定存到 log/scans/。"""
+    def get_lidar(self, quiet=False):
+        """掃描一次，回傳 LidarScan（已轉成左正），並依設定存到 log/scans/。
+
+        quiet=True：終端機不印（只寫進 run.log），給 10 Hz 的控制迴圈用。"""
         start = time.monotonic()
         data = self.backend.request_scan()        # 統一格式，已轉成左正
         latency = time.monotonic() - start
@@ -963,7 +965,7 @@ class Robot:
             saved["raw_msg"] = data["raw"]        # 原始訊息（Unity 或 ROS LaserScan）
             self.save_json(f"scans/scan_{scan.index:04d}.json", saved)
         dist, ang = scan.nearest()
-        self.log.info("LiDAR #%d %d 條射線 命中 %d 前方 %.2f m 最近 %.2f m @ %s° odom %s 耗時 %.3f 秒",
+        (self.log.debug if quiet else self.log.info)("LiDAR #%d %d 條射線 命中 %d 前方 %.2f m 最近 %.2f m @ %s° odom %s 耗時 %.3f 秒",
                       scan.index, len(scan.ranges), len(scan.valid_indices()),
                       scan.front_distance(), dist, f"{ang:.0f}" if ang is not None else "-",
                       scan.odom, latency)

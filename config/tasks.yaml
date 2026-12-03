@@ -1,0 +1,86 @@
+# =============================================================
+# 任務層設定（sim / real 共用）
+# sim.yaml / real.yaml 裡如果有同名區段（retry / recovery / tasks / task_timeout_sec），會覆蓋這裡。
+# 設計說明：docs/TASK_ARCHITECTURE.md
+# =============================================================
+
+task_timeout_sec: 600              # 整個任務最多幾秒
+
+# ---------------- 重試 ----------------
+retry:
+  default:
+    max_tries: 3                   # 每個步驟最多試幾次
+    timeout_sec: 30                # 每次嘗試最多幾秒
+    backoff_sec: 0.5               # 兩次嘗試之間等幾秒
+    on_give_up: abort              # 次數用完：abort（結束任務）/ skip（跳到 skip_to）/ go_home
+    no_retry: [arm_rejected, disconnected, aborted]   # 這些失敗不重試
+    on_fail:                       # 失敗原因 → 依序嘗試的恢復動作
+      not_found: [rotate_scan]
+      stuck: [unstuck]
+      collision: [back_off, realign]
+      no_clearance: [back_off]
+      empty_grasp: [back_off, realign]
+      timeout: [back_off]
+      default: [wait_and_retry]
+  steps:                           # 只寫跟 default 不同的地方（key = 任務名.狀態名）
+    task2.leave_start:
+      max_tries: 2
+      timeout_sec: 20
+    task2.go_to_ramp:
+      timeout_sec: 60
+      on_fail:
+        collision: [back_off]
+    task2.climb:
+      max_tries: 2
+      timeout_sec: 40
+      on_give_up: abort
+      no_retry: [arm_rejected, disconnected, aborted, error]   # 沒對準中線（error）重試也沒用
+      on_fail:
+        stuck: [back_off]
+        collision: [back_off]
+
+# ---------------- 恢復動作參數 ----------------
+recovery:
+  rotate_scan:
+    step_deg: 30
+    max_deg: 360
+  back_off:
+    distance_m: 0.15
+    speed_mps: 0.1
+  unstuck:
+    max_attempts: 2
+    back_m: 0.10
+    turn_deg: 20
+  wait_and_retry:
+    seconds: 1.0
+  realign:
+    sector_deg: 60                 # 沒有任務參考時：對齊這個扇形內最明顯的牆
+  go_home:
+    speed_mps: 0.15
+    arrive_tol_m: 0.15
+    approach_m: 0.8                # 先到起點前方幾公尺（中繼點），轉回出發朝向後倒車進去
+    approach_tol_m: 0.45           # 往中繼點途中被防撞擋下時，離中繼點多近還可以繼續
+    # ⚠ 已知限制：起點貼牆，中繼點太靠牆時車頭朝牆過去會被擋；做「回起點」子任務時再改成任務專用路線
+
+# ---------------- 各任務參數 ----------------
+tasks:
+  task2:
+    speed_mps: 0.15                # 一般行駛速度
+    leave_start_m: 0.6             # 離開起點：先往前直走（起點貼牆，不能原地轉）
+    # 橋的入口與方向（「起點座標系」：x = 出發時車頭方向，y = 出發時的左方，單位 m）
+    # 來源（2026-12-03）：俯視截圖（牆當比例尺，約 126 px/m）+ leave_start 那次的 LiDAR 掃描
+    #   （logs/20261203_201215_task2）。地圖座標 = (Unity z, −Unity x)，起點 laser (1.416, 1.648) 朝 −x。
+    #   - 橋沿地圖 y 方向（截圖的左右），長 2.0 m（bridge2M）：右端地面 y≈0.98、左端 y≈−1.01
+    #   - 橋寬：LiDAR 看到兩側 x≈0.17 與 x≈0.85 → 中線 x≈0.51，寬約 0.68 m
+    #   - 兩端各約 0.6 m 斜坡／階梯，中間平台約 y 0.38 ~ −0.37
+    # ramp_entry 是「轉向上坡方向之後」laser 要在的點：中線上、離右端地面 0.49 m
+    #   → 地圖 (0.51, 1.47) → 起點座標 (1.416−0.51, 1.648−1.47) = (0.91, 0.18)
+    #   （車頭在 laser 前 0.34 m，所以車頭離坡道還有約 0.15 m）
+    ramp_entry: [0.91, 0.18]
+    ramp_heading_deg: 90.0         # 上坡方向 = 地圖 −y = 出發朝向往左 90°
+    # climb_m：從對準點往上坡方向走 1.40 m → laser 在地圖 y≈0.07，
+    #   車頭約 y −0.27、車尾約 y 0.17 ~ 0.32（看車體模型），整台車都在平台上
+    climb_m: 1.40
+    ramp_lateral_tol_m: 0.08       # 上坡前離中線最多偏多少（橋寬 0.68、車寬約 0.33）
+    climb_speed_mps: 0.12
+    climb_front_stop_m: 0.05       # 上坡時前方安全距離（車身前緣再留多少，比平常小）

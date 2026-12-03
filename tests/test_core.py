@@ -1,0 +1,165 @@
+"""core/ 離線測試（用 FakeRobot，不需要 Unity）。
+
+執行（在 wildbot_workspace/team/）：
+    ..\\..\\.venv\\Scripts\\python.exe -m unittest tests.test_core -v
+"""
+
+import math
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from config_util import deep_merge, load_task_config  # noqa: E402
+from core import motion  # noqa: E402
+from core.context import TaskContext  # noqa: E402
+from core.recovery import go_home  # noqa: E402
+from core.result import Fail, StepResult  # noqa: E402
+from core.retry import RetryPolicy, load_policy, run_step  # noqa: E402
+from robot import wrap_rad  # noqa: E402
+from tests.fake_robot import FakeRobot  # noqa: E402
+from tasks.task2_bridge import Task2Bridge  # noqa: E402
+
+UNITY_LIKE_WALLS = [(-2.15, -2.0, 1.85, -2.0), (1.85, -2.0, 1.85, 2.0), (1.85, 2.0, -2.15, 2.0), (-2.15, 2.0, -2.15, -2.0),
+                    (-0.5, -0.6, -0.5, 0.2)]          # 加一面內牆，讓掃描比對有特徵
+
+
+def make_ctx(robot):
+    cfg = load_task_config(robot.cfg)
+    ctx = TaskContext(robot, cfg, "test")
+    ctx.remember_home()
+    ctx.start_task_timer(60)          # 測試保護：任何迴圈最多 60 秒
+    return ctx
+
+
+class CoreTests(unittest.TestCase):
+    def tearDown(self):
+        self.robot.close()
+
+    def test_turn_by_closed_loop(self):
+        self.robot = FakeRobot(walls=UNITY_LIKE_WALLS, start=(0.6, 0.3, 0.0))
+        ctx = make_ctx(self.robot)
+        before = self.robot.true_pose()
+        r = motion.turn_by(ctx, 90)
+        self.assertTrue(r.ok, r.short())
+        after = self.robot.true_pose()
+        truth = math.degrees(wrap_rad(after.yaw - before.yaw))
+        print(f"\n  turn_by 90：真實 {truth:.1f}°，LiDAR 量到 {r.data['measured_deg']:.1f}°，odom {r.data['odom_deg']:.1f}°")
+        self.assertAlmostEqual(truth, 90, delta=4)
+        self.assertAlmostEqual(math.degrees(ctx.heading - ctx.home_heading), truth, delta=4)
+
+    def test_turn_clearance_at_unity_start(self):
+        # Unity 起點：laser 右邊牆 0.36 m、後方牆 0.44 m。轉軸在 laser 右方 0.265 m（離牆只剩 0.095 m）
+        self.robot = FakeRobot(walls=UNITY_LIKE_WALLS, start=(1.42, 1.65, math.pi))
+        ctx = make_ctx(self.robot)
+        right = motion.turn_by(ctx, -45)
+        print(f"\n  起點右轉 45°：{right.short()}")
+        self.assertEqual(right.reason, Fail.NO_CLEARANCE)        # 車頭會掃到右邊的牆
+        at_start = motion.turn_by(ctx, 45)
+        print(f"  起點直接左轉 45°：{at_start.short()}")
+        self.assertEqual(at_start.reason, Fail.NO_CLEARANCE)     # 車尾會掃到後面的牆
+        self.assertTrue(motion.drive_distance(ctx, 0.3, 0.15).ok)
+        left = motion.turn_by(ctx, 45)
+        print(f"  前進 0.3 m 後左轉 45°：{left.short()}")
+        print(f"  起點左轉 45°：{left.short()}")
+        self.assertTrue(left.ok, left.short())                   # 往左轉：車身往牆的反方向掃
+        self.assertEqual(self.robot.blocked_steps, 0)
+
+    def test_drive_stops_before_wall(self):
+        self.robot = FakeRobot(walls=UNITY_LIKE_WALLS, start=(0.6, 0.0, 0.0))
+        ctx = make_ctx(self.robot)
+        r = motion.drive_distance(ctx, 2.0, 0.2)
+        p = self.robot.true_pose()
+        print(f"\n  衝向牆：{r.short()}，laser 停在 x={p.x:.2f}（牆在 1.85，車頭在 laser 前 0.34）")
+        self.assertEqual(r.reason, Fail.COLLISION)
+        self.assertLess(p.x + 0.34, 1.85 - 0.05)                 # 車頭（夾爪）沒碰到牆
+        self.assertEqual(self.robot.blocked_steps, 0)
+
+    def test_retry_with_recovery(self):
+        self.robot = FakeRobot(walls=UNITY_LIKE_WALLS, start=(0.0, 0.0, 0.0))
+        ctx = make_ctx(self.robot)
+        calls = []
+
+        def flaky(ctx_, attempt):
+            calls.append(attempt)
+            return StepResult.success("ok") if attempt >= 3 else StepResult.failure(Fail.STUCK, "假裝卡住")
+
+        policy = RetryPolicy(max_tries=3, timeout_sec=5, backoff_sec=0.0,
+                             on_fail={"stuck": ["wait_and_retry"], "default": ["wait_and_retry"]})
+        ctx.cfg = deep_merge(ctx.cfg, {"recovery": {"wait_and_retry": {"seconds": 0.05}}})
+        r = run_step(ctx, "test.flaky", flaky, policy)
+        kinds = [(e["kind"], e["name"]) for e in ctx.journal]
+        print(f"\n  重試：{r.short()}，journal = {kinds}")
+        self.assertTrue(r.ok)
+        self.assertEqual(calls, [1, 2, 3])
+        self.assertEqual(sum(1 for k in kinds if k == ("recovery", "wait_and_retry")), 2)
+
+    def test_give_up_and_no_retry(self):
+        self.robot = FakeRobot(walls=UNITY_LIKE_WALLS, start=(0.0, 0.0, 0.0))
+        ctx = make_ctx(self.robot)
+        policy = RetryPolicy(max_tries=3, timeout_sec=5, backoff_sec=0.0, on_give_up="go_home",
+                             on_fail={"default": ["wait_and_retry"]})
+        r = run_step(ctx, "test.arm", lambda c, a: StepResult.failure(Fail.ARM_REJECTED, "x"), policy)
+        self.assertEqual(r.data["give_up"], "go_home")
+        self.assertEqual(sum(1 for e in ctx.journal if e["kind"] == "step"), 1)      # 不重試
+        p = load_policy(ctx.cfg, "task2.climb")
+        self.assertEqual(p.max_tries, 2)
+        self.assertEqual(p.on_fail["stuck"], ["back_off"])
+        self.assertEqual(p.on_fail["not_found"], ["rotate_scan"])                     # 從 default 合併
+
+    def test_timeout(self):
+        self.robot = FakeRobot(walls=UNITY_LIKE_WALLS, start=(0.0, 0.0, 0.0))
+        ctx = make_ctx(self.robot)
+
+        def slow(ctx_, attempt):
+            ctx_.sleep(5)
+            return StepResult.success()
+
+        r = run_step(ctx, "test.slow", slow, RetryPolicy(max_tries=1, timeout_sec=0.3, on_fail={}))
+        self.assertEqual(r.reason, Fail.TIMEOUT)
+
+    def test_task2_and_go_home(self):
+        # 起點跟 Unity 一樣：laser (1.416, 1.648) 朝 -x、右邊貼牆。用 tasks.yaml 的真實參數。
+        # 橋：中線 x=0.51、寬 0.68（兩側 x=0.17 / 0.85），沿 -y 方向；LiDAR 平面只看得到平台附近的兩側
+        # （假機器人不模擬坡度，只把兩側當牆，檢查車子沒有擦到橋側）
+        bridge_sides = [(0.17, 0.5, 0.17, -0.4), (0.85, 0.5, 0.85, -0.4)]
+        walls = UNITY_LIKE_WALLS[:4] + bridge_sides
+        self.robot = FakeRobot(walls=walls, start=(1.416, 1.648, math.pi))
+        task = Task2Bridge(self.robot)
+        report = task.run()
+        p = self.robot.true_pose()
+        print(f"\n  任務 2（假場地）：{report['result']}，計分點 {list(report['checkpoints'])}，"
+              f"最後 laser ({p.x:.2f}, {p.y:.2f})，被擋住 {self.robot.blocked_steps} 步")
+        self.assertEqual(report["result"], "DONE")
+        self.assertIn("on_bridge", report["checkpoints"])
+        heading_err = math.degrees(wrap_rad(task.ctx.heading - p.yaw))
+        print(f"  朝向估計誤差：{heading_err:+.1f}°（ctx.heading {math.degrees(task.ctx.heading):.1f}°，真實 {p.yaw_deg:.1f}°）")
+        for e in task.ctx.journal:
+            print(f"    {e['kind']:8} {e['name']:18} {e['detail']}")
+        self.assertLess(abs(heading_err), 5)
+        # 預期終點：對準點 (起點座標 0.91, 0.18) → 地圖 (0.51, 1.47)，再往 -y 走 1.40 → (0.51, 0.07)
+        self.assertAlmostEqual(p.x, 0.51, delta=0.08)        # 左右（橋中線）誤差要小，不然會掉下橋
+        self.assertAlmostEqual(p.y, 0.07, delta=0.10)
+        self.assertEqual(self.robot.blocked_steps, 0)
+        # go_home（回起點）屬於之後的子任務：起點貼牆，通用 go_home 不一定進得去，到時改成任務專用路線再測
+
+    def test_go_home_open_area(self):
+        # 起點不貼牆時，通用 go_home 要能回去（走出去、轉一圈再回來）
+        self.robot = FakeRobot(walls=UNITY_LIKE_WALLS, start=(0.9, 0.9, math.pi))
+        ctx = make_ctx(self.robot)
+        self.assertTrue(motion.drive_distance(ctx, 0.5, 0.15).ok)
+        self.assertTrue(motion.turn_by(ctx, 60).ok)
+        self.assertTrue(motion.drive_distance(ctx, 0.4, 0.15).ok)
+        r = go_home(ctx)
+        p = self.robot.true_pose()
+        print(f"\n  go_home（空曠起點）：{r.short()}，laser ({p.x:.2f}, {p.y:.2f})，朝向 {p.yaw_deg:.0f}°")
+        self.assertTrue(r.ok, r.short())
+        # 已知限制：最後倒車只修正前後、不修正左右，誤差約 0.2~0.3 m（做「回起點」子任務時改進）
+        self.assertLess(math.hypot(p.x - 0.9, p.y - 0.9), 0.3)
+        self.assertLess(abs(math.degrees(wrap_rad(p.yaw - math.pi))), 6)
+        self.assertEqual(self.robot.blocked_steps, 0)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

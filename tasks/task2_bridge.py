@@ -1,0 +1,110 @@
+"""任務 2：自主上橋 → 過橋 → 下橋 → 回起點。
+
+目前只完成第一個子任務「導航到橋上」：
+    leave_start → go_to_ramp → face_ramp → climb（計分點 on_bridge）→ DONE
+之後再加：cross → descend → return_home → park。
+
+參數在 config/tasks.yaml 的 tasks.task2（⚠ 橋的入口 / 方向待俯視截圖確認）。
+座標用「起點座標系」：x = 出發時車頭方向，y = 出發時的左方（m），由 ctx.start_frame_to_map() 換算。
+
+每個步驟都可以重複執行（重試時從「目前位置」重新計算剩下的量），不會因為重試而多走。
+"""
+
+from __future__ import annotations
+
+import math
+
+from core import motion
+from core.result import Fail, StepResult
+from core.task_base import DONE, State, TaskStateMachine
+
+
+class Task2Bridge(TaskStateMachine):
+    name = "task2"
+
+    def build_states(self):
+        return [
+            State("leave_start", self.leave_start, next="go_to_ramp"),
+            State("go_to_ramp", self.go_to_ramp, next="face_ramp"),
+            State("face_ramp", self.face_ramp, next="climb"),
+            State("climb", self.climb, next=DONE, checkpoint="on_bridge"),
+        ]
+
+    # ---------- 共用 ----------
+    def ramp_heading(self, ctx):
+        return ctx.home_heading + math.radians(float(self.params["ramp_heading_deg"]))
+
+    def ramp_entry_map(self, ctx):
+        x, y = self.params["ramp_entry"]
+        return ctx.start_frame_to_map(float(x), float(y))
+
+    def on_start(self, ctx):
+        # realign 恢復動作：轉回上坡方向
+        ctx.memory["realign_ref"] = lambda c: motion.turn_to_heading(c, self.ramp_heading(c))
+        entry = self.ramp_entry_map(ctx)
+        ctx.log.info("任務 2 參數：離開起點 %.2f m；坡道對準點（起點座標）%s → 地圖 (%.2f, %.2f)；"
+                     "上坡方向 %+.0f°；上坡 %.2f m（⚠ 待俯視圖確認）",
+                     float(self.params["leave_start_m"]), self.params["ramp_entry"], entry[0], entry[1],
+                     float(self.params["ramp_heading_deg"]), float(self.params["climb_m"]))
+
+    # ---------- 狀態 ----------
+    def leave_start(self, ctx, attempt):
+        """起點貼牆不能原地轉：先往前直走，走到離起點 leave_start_m。"""
+        pose = ctx.pose()
+        done = math.hypot(pose.x - ctx.home.x, pose.y - ctx.home.y) if pose else 0.0
+        remaining = float(self.params["leave_start_m"]) - done
+        if remaining <= 0.02:
+            return StepResult.success(f"已離開起點 {done:.2f} m")
+        return motion.drive_distance(ctx, remaining, float(self.params["speed_mps"]))
+
+    def ramp_errors(self, ctx, pose):
+        """目前 laser 相對「坡道中線」的誤差：(沿坡道前進了多少, 左右偏多少（左正）)。"""
+        ex, ey = self.ramp_entry_map(ctx)
+        h = self.ramp_heading(ctx)
+        dx, dy = pose.x - ex, pose.y - ey
+        along = dx * math.cos(h) + dy * math.sin(h)
+        lateral = -dx * math.sin(h) + dy * math.cos(h)
+        return along, lateral
+
+    def go_to_ramp(self, ctx, attempt):
+        """開到「轉向前的點」：原地轉是繞右側的轉軸，轉完 laser 會移位，
+        所以先算好轉之前要停在哪裡，轉到上坡方向之後 laser 才會剛好落在 ramp_entry（坡道中線上）。"""
+        ex, ey = self.ramp_entry_map(ctx)
+        pose = ctx.pose()
+        px, py = motion.point_before_turn(ctx, pose, ex, ey, self.ramp_heading(ctx))
+        ctx.log.info("坡道對準點 (%.2f, %.2f)；考慮轉軸偏移，轉向前先開到 (%.2f, %.2f)", ex, ey, px, py)
+        return motion.go_to_point(ctx, px, py, float(self.params["speed_mps"]), tol_m=0.06)
+
+    def face_ramp(self, ctx, attempt):
+        r = motion.turn_to_heading(ctx, self.ramp_heading(ctx))
+        if not r.ok:
+            return r
+        along, lateral = self.ramp_errors(ctx, ctx.pose())
+        ctx.log.info("對準坡道：沿坡道 %+.2f m、左右偏 %+.2f m（容許 ±%.2f）",
+                     along, lateral, float(self.params["ramp_lateral_tol_m"]))
+        r.data.update(along_m=along, lateral_m=lateral)
+        return r
+
+    def climb(self, ctx, attempt):
+        """沿上坡方向前進到 climb_m（以「對準點沿坡道方向的投影」計算剩下距離）。"""
+        pose = ctx.pose()
+        h = self.ramp_heading(ctx)
+        progress, lateral = self.ramp_errors(ctx, pose) if pose else (0.0, 0.0)
+        tol = float(self.params["ramp_lateral_tol_m"])
+        if abs(lateral) > tol:
+            # 橋面寬約 0.68 m、車寬約 0.33 m：偏太多會從側邊掉下去 → 不上坡，結束任務（之後再加自動修正）
+            return StepResult.failure(Fail.ERROR, f"沒對準坡道中線：左右偏 {lateral:+.2f} m（容許 ±{tol:.2f}）",
+                                      lateral_m=lateral)
+        remaining = float(self.params["climb_m"]) - progress
+        if remaining <= 0.03:
+            return StepResult.success(f"已在橋上（沿坡道 {progress:.2f} m）", progress_m=progress)
+        heading_err = math.degrees(math.atan2(math.sin(ctx.heading - h), math.cos(ctx.heading - h)))
+        if abs(heading_err) > 5:
+            r = motion.turn_by(ctx, -heading_err)
+            if not r.ok:
+                return r
+        r = motion.drive_distance(ctx, remaining, float(self.params["climb_speed_mps"]),
+                                  front_stop_m=float(self.params["climb_front_stop_m"]))
+        if not r.ok:
+            return r
+        return StepResult.success(f"上坡 {remaining:.2f} m 完成", progress_m=progress + r.data["travelled_m"])

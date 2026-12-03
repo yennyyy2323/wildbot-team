@@ -100,3 +100,27 @@ def load_config(name_or_path="sim"):
         data = _parse_simple_yaml(text)
     data["_config_path"] = str(path)
     return data
+
+
+def deep_merge(base, override):
+    """遞迴合併兩個 dict：override 的值蓋掉 base（dict 會往下合併，其他型別直接取代）。回傳新的 dict。"""
+    result = dict(base)
+    for key, value in (override or {}).items():
+        if isinstance(value, dict) and isinstance(result.get(key), dict):
+            result[key] = deep_merge(result[key], value)
+        else:
+            result[key] = value
+    return result
+
+
+TASK_SECTIONS = ("task_timeout_sec", "retry", "recovery", "tasks")
+
+
+def load_task_config(robot_cfg):
+    """任務層設定：config/tasks.yaml（sim / real 共用）再被 robot_cfg（sim.yaml / real.yaml）裡
+    同名區段覆蓋。回傳合併後的完整設定（包含 robot_cfg 的其他區段，例如 geometry、monitors）。"""
+    tasks = load_config(CONFIG_DIR / "tasks.yaml")
+    tasks.pop("_config_path", None)
+    overrides = {k: robot_cfg[k] for k in TASK_SECTIONS if k in robot_cfg}
+    merged = deep_merge(robot_cfg, deep_merge(tasks, overrides))
+    return merged

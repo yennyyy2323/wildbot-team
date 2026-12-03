@@ -59,6 +59,47 @@ arm:
     axis2: [-150, 150]
     gripper: [-150, 150]
 
+# ---------------- 車體幾何（任務層用）----------------
+geometry:
+  # 遠端原地轉向的轉軸（= 模型原點，在車身外面），相對 laser（前方 / 左方，m）。
+  #   距離 0.265 m：由 odom 推得（odom 是把 laser 偏移量照指令角度旋轉，0.254 m / 57.3° → 0.265，無碰撞誤差）
+  #   方向：右方、略偏後（2026-12-02 debug 真實位置反推；當時有碰撞，距離 0.29 偏大，只取方向）
+  turn_pivot_forward_m: -0.01
+  turn_pivot_left_m: -0.265
+  # 車身矩形（laser 座標）：[前, 後, 左, 右] 各延伸幾公尺。
+  #   來源：Assets/urdf/v6_unity_urdf_v2/v6.urdf 的零件位置（輪子前後跨 0.29 m、左右 0.21 m，
+  #   夾爪在 laser 前方約 0.30 m）+ 上面的轉軸位置；取保守值（左右各多留一點）。
+  #   繞轉軸的最大半徑約 0.58 m（左前角）。
+  footprint_m: [0.34, 0.10, 0.20, 0.13]
+  # 相機畫面被夾爪遮住的區域（比例 0~1），偵測時忽略
+  camera_mask: [0.33, 0.66, 0.67, 1.0]   # [x0, y0, x1, y1]
+
+# ---------------- 失敗判斷門檻（任務層用）----------------
+monitors:
+  loop_hz: 10                    # 控制迴圈頻率
+  stuck_window_sec: 1.5          # 有送線速度但 odom 位置幾乎沒變多久 → 卡住
+  stuck_min_move_m: 0.02
+  stuck_min_cmd_mps: 0.05
+  front_stop_m: 0.10             # 前進：車身前緣（footprint 前）再留多少安全距離就停
+  rear_stop_m: 0.10              # 倒車：車身後緣再留多少
+  guard_sector_deg: 30           # 防撞扇形半寬
+  turn_rate_radps: 0.4           # 閉迴路轉向的最大角速度
+  turn_min_rate_radps: 0.12      # 接近目標時的最小角速度
+  turn_tol_deg: 3                # 轉到誤差小於幾度算完成
+  turn_clear_margin_m: 0.05      # 原地轉：車身掃過的範圍離障礙物至少幾公尺
+  arc_speed_mps: 0.1             # 原地轉空間不夠時，改用弧線轉向的速度
+  arc_radius_m: 0.5              # 弧線半徑
+  arc_side_stop_m: 0.08          # 弧線轉向：外側車身邊緣再留多少
+  turn_stall_window_sec: 1.0     # 轉向時 LiDAR 量到的角度多久沒增加 → 卡住
+  turn_stall_min_deg: 1.5
+  grasp_close_deg: 0             # ⚠ 待測：夾爪「完全闔起」的角度（sim 是偏移角）
+  grasp_empty_tol_deg: 3
+  # 開始任務前等車子停穩才記住起點（按 Play 時車子會從場外移進來）
+  settle_timeout_sec: 10         # 最多等幾秒
+  settle_window_sec: 0.6         # 連續這麼久都沒在動才算停穩
+  settle_tol_m: 0.005            # 「沒在動」：odom 位置變化小於這個值
+  settle_min_hit_ratio: 0.5      # LiDAR 至少一半射線有命中（剛連上時可能 0 命中）
+
 # ---------------- Log 與存檔 ----------------
 log:
   dir: logs                      # 相對於 wildbot_workspace/team/

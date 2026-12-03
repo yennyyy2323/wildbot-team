@@ -75,6 +75,39 @@ arm:
   # 預設姿勢：待現場確認後再填。沒填的話 set_arm() 三個值都要自己給，arm_home() 不能用。
   default: null
 
+# ---------------- 車體幾何（任務層用）----------------
+geometry:
+  turn_pivot_forward_m: 0.0      # 待現場量測：原地轉的轉軸相對 laser 的位置
+  turn_pivot_left_m: 0.0
+  footprint_m: [0.15, 0.30, 0.15, 0.15]  # 待現場量測：車身 [前, 後, 左, 右]（laser 座標）
+  camera_mask: [0.33, 0.66, 0.67, 1.0]   # 待現場確認
+
+# ---------------- 失敗判斷門檻（任務層用）----------------
+monitors:
+  loop_hz: 10
+  stuck_window_sec: 1.5
+  stuck_min_move_m: 0.02         # 實機沒有 odom：改看 LiDAR 前 / 後距離變化
+  stuck_min_cmd_mps: 0.05
+  front_stop_m: 0.10             # 前進：車身前緣（footprint 前）再留多少安全距離就停
+  rear_stop_m: 0.10              # 倒車：車身後緣再留多少
+  guard_sector_deg: 30
+  turn_rate_radps: 0.4
+  turn_min_rate_radps: 0.12
+  turn_tol_deg: 3
+  turn_clear_margin_m: 0.05
+  arc_speed_mps: 0.1
+  arc_radius_m: 0.5
+  arc_side_stop_m: 0.08          # 弧線轉向：外側車身邊緣再留多少
+  turn_stall_window_sec: 1.0
+  turn_stall_min_deg: 1.5
+  grasp_close_deg: 168           # 夾爪接近闔起（絕對角，手冊下限 168°）
+  grasp_empty_tol_deg: 3
+  # 開始任務前等車子停穩才記住起點（按 Play 時車子會從場外移進來）
+  settle_timeout_sec: 10         # 最多等幾秒
+  settle_window_sec: 0.6         # 連續這麼久都沒在動才算停穩
+  settle_tol_m: 0.01             # 「沒在動」：沒有 odom：LiDAR 距離變化中位數（有雜訊，放寬）小於這個值
+  settle_min_hit_ratio: 0.5      # LiDAR 至少一半射線有命中（剛連上時可能 0 命中）
+
 # ---------------- Log 與存檔 ----------------
 log:
   dir: logs

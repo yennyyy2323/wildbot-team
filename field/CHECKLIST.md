@@ -34,10 +34,11 @@
 
 - [ ] 筆電連上機器人網路（WiFi 名稱 / 密碼：問助教，**不要寫進 git**）
 - [ ] 確認機器人 IP，並測試連線：`ping <機器人IP>`
-- [ ] SSH 登入機器人（帳號、密碼問助教）：
+- [ ] SSH 登入機器人（帳號 `wildbot`，密碼：待助教公布，**不要寫進 git**）：
   ```powershell
-  ssh <帳號>@<機器人IP>
+  ssh wildbot@<機器人IP>
   ```
+  （也可以用 VS Code 的 Remote - SSH 擴充連線，同一組帳號）
 - [ ] 啟動 Docker（**指令以手冊 / 助教說明為準**，以下為參考）：
   ```bash
   docker ps -a                        # 看有哪些 container、是否已在執行
@@ -54,7 +55,8 @@
 
 ## 2. 用 Foxglove 確認 topic
 
-- [ ] 打開 Foxglove，連到機器人（位址 / port 問助教，例如 `ws://<機器人IP>:8765` 或 rosbridge `ws://<機器人IP>:9090`）
+- [ ] 打開 Foxglove 桌面版 → Open connection → 選 **Rosbridge** → 輸入 `ws://<機器人IP>:9090`
+  （手冊用 Rosbridge，**不要**安裝或使用 foxglove_bridge / port 8765）
 - [ ] 確認下列 topic **存在**、**型別一致**，不一樣就改 `config/real.yaml` 的 `topics:` / `types:`：
 
   | 用途 | topic | 型別 | 確認 |
