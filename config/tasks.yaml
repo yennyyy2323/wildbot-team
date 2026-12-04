@@ -131,7 +131,7 @@ tasks:
     detect_conf: 0.4
     camera_f_px: 408               # 相機焦距（label_panda.py 擬合）
     align_tol_deg: 2.0
-    grab_dist_m: 0.38              # 夾取時 laser 離熊貓：0.42 第 1 次空夾、往前 3 cm 重夾成功（logs/20261205_000438_task1）→ 0.38
+    grab_dist_m: 0.36              # 夾取時 laser 離熊貓：0.42 空夾、0.38 夾到但只勾住頭（logs/20261205_001419_task1）→ 0.36 夾深一點
     approach_speed_mps: 0.1
     # 手臂姿勢 [axis1, axis2, gripper]（axis1 越小夾爪越高；gripper 越大越開，0 = 夾緊）
     arm_carry_clear: [120, 150, 50]   # 找熊貓、接近時：夾爪收起來不擋相機
