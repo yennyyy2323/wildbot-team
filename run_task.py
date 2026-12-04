@@ -14,9 +14,10 @@ import argparse
 import sys
 
 from robot import Robot
+from tasks.task1_panda import Task1Panda
 from tasks.task2_bridge import Task2Bridge
 
-TASKS = {"task2": Task2Bridge}
+TASKS = {"task1": Task1Panda, "task2": Task2Bridge}
 
 
 def main():

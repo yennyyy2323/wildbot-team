@@ -177,6 +177,11 @@ class FakeRobot:
             self.cmd = (max(-lim_v, min(lim_v, linear)), max(-lim_w, min(lim_w, angular)))
             self.cmd_time = time.monotonic()
 
+    def set_arm(self, axis1=None, axis2=None, gripper=None):
+        """假手臂：只記錄（不模擬夾取）。"""
+        self.arm_cmds = getattr(self, "arm_cmds", []) + [(axis1, axis2, gripper)]
+        return None
+
     def stop(self):
         with self.lock:
             self.cmd = (0.0, 0.0)

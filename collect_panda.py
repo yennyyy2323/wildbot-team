@@ -59,6 +59,9 @@ def main():
     parser.add_argument("--conf", type=float, default=0.10, help="信心門檻（先放低，看它把熊貓認成什麼）")
     parser.add_argument("--interval", type=float, default=0.5, help="每幾秒拍一張")
     parser.add_argument("--seconds", type=float, default=180, help="最多收集幾秒")
+    parser.add_argument("--arm", default="120,150,50",
+                        help="開始前把手臂設成這個姿勢 axis1,axis2,gripper（預設 120/150/50：夾爪收起來，不擋相機；"
+                             "設成 none 就不動手臂）")
     parser.add_argument("--wait", type=float, default=None)
     args = parser.parse_args()
 
@@ -68,6 +71,10 @@ def main():
     with Robot(args.config, run_name="collect_panda") as robot:
         log = robot.log
         robot.wait_ready(timeout=args.wait)
+        if args.arm.lower() != "none":
+            a1, a2, g = (float(v) for v in args.arm.split(","))
+            log.info("手臂設成 %g/%g/%g（夾爪收起來不擋相機），約 5 秒……", a1, a2, g)
+            robot.set_arm(axis1=a1, axis2=a2, gripper=g)
         det_dir = robot.run_dir / "det"
         det_dir.mkdir(parents=True, exist_ok=True)
         log.info("YOLO 權重 %s（類別 %d 個），信心門檻 %.2f；現在可以點 Game 畫面用 I/J/K/L 開車",
@@ -93,6 +100,8 @@ def main():
                 near = nearest_panda(truth)
                 rec = {"image": f"images/img_{idx:04d}.jpg", "detections": dets,
                        "debug_true_pose": str(truth) if truth else None,
+                       "true_xyyaw": [truth.x, truth.y, truth.yaw] if truth else None,
+                       "odom_xyyaw": [scan.odom.x, scan.odom.y, scan.odom.yaw] if scan.odom else None,
                        "nearest_panda": {"name": near[0], "dist_m": round(near[1], 2), "bearing_deg": round(near[2], 1)}
                        if near else None}
                 records.append(rec)

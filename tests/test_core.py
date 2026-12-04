@@ -19,6 +19,7 @@ from core.result import Fail, StepResult  # noqa: E402
 from core.retry import RetryPolicy, load_policy, run_step  # noqa: E402
 from robot import wrap_rad  # noqa: E402
 from tests.fake_robot import FakeRobot  # noqa: E402
+from tasks.task1_panda import Task1Panda  # noqa: E402
 from tasks.task2_bridge import Task2Bridge  # noqa: E402
 
 UNITY_LIKE_WALLS = [(-2.15, -2.0, 1.85, -2.0), (1.85, -2.0, 1.85, 2.0), (1.85, 2.0, -2.15, 2.0), (-2.15, 2.0, -2.15, -2.0),
@@ -237,6 +238,23 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(self.robot.forbidden_hits, 0)
         self.assertEqual(self.robot.blocked_steps, 0)
         # go_home（回起點）屬於之後的子任務：起點貼牆，通用 go_home 不一定進得去，到時改成任務專用路線再測
+
+    def test_task1_route(self):
+        # 任務 1 路線（假機器人不模擬夾取與相機）：繞 laser 轉向藍熊貓 → 停在離熊貓 0.42 m → 倒車回藍色區
+        self.robot = FakeRobot(walls=UNITY_LIKE_WALLS[:4], start=(1.416, 1.648, math.pi))
+        task = Task1Panda(self.robot)
+        task.find_panda = lambda ctx, save_name=None: (300, 300, 340, 400, 0.9) if not (save_name or "").startswith("lifted") else (290, 150, 350, 280, 0.9)
+        report = task.run()
+        p = self.robot.true_pose()
+        grab = [e for e in task.ctx.journal if e["name"] == "task1.approach"][-1]
+        print(f"\n  任務 1（假場地）：{report['result']}，計分點 {list(report['checkpoints'])}，"
+              f"最後 laser ({p.x:.3f}, {p.y:.3f}) 朝向 {p.yaw_deg:.1f}°，手臂指令 {len(self.robot.arm_cmds)} 個")
+        self.assertEqual(report["result"], "DONE")
+        self.assertIn("home", report["checkpoints"])
+        self.assertAlmostEqual(p.yaw_deg, -90, delta=5)
+        self.assertAlmostEqual(p.y, 2.0 - 0.40, delta=0.03)          # 倒車到正後方 0.40 m
+        self.assertTrue(1.19 + 0.185 < p.x < 1.79 - 0.185)            # 左右在藍色區內
+        self.assertEqual(self.robot.blocked_steps, 0)
 
     @unittest.skip("已知限制：通用 go_home 改用實測車身後誤差 0.6~0.8 m 且不穩定；做「回起點」子任務時改成專用路線再恢復")
     def test_go_home_open_area(self):

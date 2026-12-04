@@ -135,7 +135,9 @@ def arc_turn(ctx, angle_deg, speed=None, radius_m=None, laser_radius_m=None):
     scan = ctx.scan()
     tracker = ScanYawTracker(ctx.geo)
     tracker.reset(scan)
-    stall = StuckDetector(mon)
+    # laser 半徑很小（幾乎繞 laser 轉）時 laser 位置不太動，不能用「位置沒變 = 卡住」→ 改看轉角有沒有增加
+    spin_in_place = laser_radius_m is not None and float(laser_radius_m) < 0.1
+    stall = TurnStallDetector(mon) if spin_in_place else StuckDetector(mon)
     measured, last = 0.0, time.monotonic()
     try:
         while abs(target - measured) > math.radians(float(mon["turn_tol_deg"])):
@@ -156,7 +158,7 @@ def arc_turn(ctx, angle_deg, speed=None, radius_m=None, laser_radius_m=None):
             now = time.monotonic()
             measured, _q, valid = tracker.update(scan, guess_rad=w * (now - last), guess_forward_m=v * (now - last))
             last = now
-            if stall.update(v, scan):
+            if (stall.update(measured) if spin_in_place else stall.update(v, scan)):
                 ctx.add_turn(measured)
                 return StepResult.failure(Fail.STUCK, "弧線轉向卡住", measured_deg=math.degrees(measured))
     finally:
