@@ -85,26 +85,100 @@ class Task2Bridge(TaskStateMachine):
         r.data.update(along_m=along, lateral_m=lateral)
         return r
 
+    def climb_speed(self, attempt):
+        """第 attempt 次嘗試衝台階的速度（climb_speeds_mps 用完就一直用最後一個）。"""
+        speeds = [float(v) for v in self.params["climb_speeds_mps"]]
+        return speeds[min(attempt, len(speeds)) - 1]
+
     def climb(self, ctx, attempt):
-        """沿上坡方向前進到 climb_m（以「對準點沿坡道方向的投影」計算剩下距離）。"""
+        """沿上坡方向前進到 climb_m（以「對準點沿坡道方向的投影」計算剩下距離）。
+
+        坡道起點有約 8 cm 的台階：
+        - 每次嘗試用 climb_speeds_mps 裡越來越快的速度衝；第 2 次以後先倒車 climb_runup_m 助跑
+        - 進度超過 climb_slow_after_m（後輪也過了台階）就降到 climb_cruise_mps
+          （如果之前是在降速後卡住，表示斜坡也需要速度 → 之後不降速）
+        - 停車後確認進度在 deck_progress_m 內（整台車在平台上），並用 LiDAR 命中率確認升高了
+        """
+        p = self.params
         pose = ctx.pose()
         h = self.ramp_heading(ctx)
         progress, lateral = self.ramp_errors(ctx, pose) if pose else (0.0, 0.0)
-        tol = float(self.params["ramp_lateral_tol_m"])
+        tol = float(p["ramp_lateral_tol_m"])
         if abs(lateral) > tol:
             # 橋面寬約 0.68 m、車寬約 0.33 m：偏太多會從側邊掉下去 → 不上坡，結束任務（之後再加自動修正）
             return StepResult.failure(Fail.ERROR, f"沒對準坡道中線：左右偏 {lateral:+.2f} m（容許 ±{tol:.2f}）",
                                       lateral_m=lateral)
-        remaining = float(self.params["climb_m"]) - progress
-        if remaining <= 0.03:
-            return StepResult.success(f"已在橋上（沿坡道 {progress:.2f} m）", progress_m=progress)
+        climb_m = float(p["climb_m"])
+        if climb_m - progress <= 0.03:
+            return self.check_on_deck(ctx, f"已在橋上（沿坡道 {progress:.2f} m）")
+
+        # 第 2 次以後：倒車助跑（後方是剛剛開過來的空地；有後方防撞監視）
+        if attempt > 1:
+            runup = float(p["climb_runup_m"])
+            ctx.log.info("上坡第 %d 次：先倒車 %.2f m 助跑（目前沿坡道 %.2f m）", attempt, runup, progress)
+            r = motion.drive_distance(ctx, -runup, 0.15)
+            if not r.ok:
+                ctx.log.warning("助跑倒車沒有走完：%s（照樣往前衝）", r.short())
+            pose = ctx.pose()
+            progress, lateral = self.ramp_errors(ctx, pose)
+
         heading_err = math.degrees(math.atan2(math.sin(ctx.heading - h), math.cos(ctx.heading - h)))
         if abs(heading_err) > 5:
             r = motion.turn_by(ctx, -heading_err)
             if not r.ok:
                 return r
-        r = motion.drive_distance(ctx, remaining, float(self.params["climb_speed_mps"]),
-                                  front_stop_m=float(self.params["climb_front_stop_m"]))
+
+        fast = self.climb_speed(attempt)
+        slow_after = float(p["climb_slow_after_m"])
+        cruise = float(p["climb_cruise_mps"])
+        if ctx.memory.get("climb_stuck_on_slope"):
+            cruise = fast                   # 上次在斜坡（降速後）卡住 → 這次全程用快速
+        cruise = min(cruise, fast)
+        start_progress = progress
+
+        def speed_at(travelled):
+            # 還沒過台階：快速衝；過了：降速
+            return fast if start_progress + travelled < slow_after else cruise
+
+        remaining = climb_m - progress
+        ctx.log.info("上坡第 %d 次：從沿坡道 %.2f m 走到 %.2f m；%.2f m/s 衝台階，進度 %.2f m 以後 %.2f m/s",
+                     attempt, progress, climb_m, fast, slow_after, cruise)
+        r = motion.drive_distance(ctx, remaining, fast, front_stop_m=float(p["climb_front_stop_m"]),
+                                  speed_at=speed_at)
+        reached = start_progress + r.data.get("travelled_m", 0.0)
         if not r.ok:
+            if r.reason == Fail.STUCK and reached >= slow_after:
+                ctx.memory["climb_stuck_on_slope"] = True
+                ctx.log.warning("降速後在斜坡上卡住（進度 %.2f m）：下次全程用快速", reached)
+            r.data.update(progress_m=reached, speed_mps=fast)
             return r
-        return StepResult.success(f"上坡 {remaining:.2f} m 完成", progress_m=progress + r.data["travelled_m"])
+        return self.check_on_deck(ctx, f"上坡 {remaining:.2f} m 完成（衝台階 {fast:.2f} m/s）")
+
+    @staticmethod
+    def hit_ratio(scan):
+        """LiDAR 命中比例。平台上 LiDAR 高過外圍矮牆，命中率會從 ~0.97 掉到 ~0.07（2026-12-04 Unity 實測）。"""
+        return sum(1 for h in scan.hits if h) / (len(scan.hits) or 1)
+
+    def check_on_deck(self, ctx, detail):
+        """確認整台車在平台上：
+        1. 沿坡道進度在 deck_progress_m 範圍內（車頭、車尾都在平台上）
+        2. LiDAR 升高了：命中率 ≤ deck_max_hit_ratio（在地面上幾乎每條都打得到牆）
+        兩項都要成立，不然失敗（不重試，結束任務，避免在不確定的位置繼續開）。
+        """
+        ctx.sleep(0.5)                       # 等車身穩定
+        scan = ctx.scan()
+        pose = ctx.pose()
+        progress, lateral = self.ramp_errors(ctx, pose)
+        lo, hi = (float(v) for v in self.params["deck_progress_m"])
+        ratio = self.hit_ratio(scan)
+        max_ratio = float(self.params["deck_max_hit_ratio"])
+        data = {"progress_m": progress, "lateral_m": lateral, "hit_ratio": ratio}
+        ctx.log.info("平台檢查：沿坡道 %.2f m（平台範圍 %.2f ~ %.2f），左右偏 %+.2f m；"
+                     "LiDAR 命中 %.0f%%（平台上應 ≤ %.0f%%）",
+                     progress, lo, hi, lateral, ratio * 100, max_ratio * 100)
+        if not lo - 0.02 <= progress <= hi + 0.02:
+            return StepResult.failure(Fail.ERROR, f"停車位置不在平台上：沿坡道 {progress:.2f} m"
+                                      f"（應在 {lo:.2f} ~ {hi:.2f}）", **data)
+        if ratio > max_ratio:
+            return StepResult.failure(Fail.ERROR, f"LiDAR 命中 {ratio:.0%}，看起來沒有升高（不在平台上？）", **data)
+        return StepResult.success(detail, **data)

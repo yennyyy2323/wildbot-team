@@ -150,8 +150,12 @@ def turn_until(ctx, predicate, step_deg=30, max_deg=360, direction=1):
 
 
 # ---------------------------------------------------------------- 直行
-def drive_distance(ctx, distance_m, speed=None, front_stop_m=None):
-    """直行 distance_m（負 = 倒車）。有 CollisionGuard 和 StuckDetector 監視。"""
+def drive_distance(ctx, distance_m, speed=None, front_stop_m=None, speed_at=None):
+    """直行 distance_m（負 = 倒車）。有 CollisionGuard 和 StuckDetector 監視。
+
+    speed_at：可選的函式 speed_at(已走距離) -> 速度，用來在途中換速度而不停車
+    （例如上坡：衝過台階用快速，過了之後降速）。沒給就全程用 speed。
+    """
     mon, robot = ctx.mon, ctx.robot
     speed = abs(speed or ctx.cfg["recovery"]["go_home"]["speed_mps"])
     direction = 1 if distance_m >= 0 else -1
@@ -170,7 +174,8 @@ def drive_distance(ctx, distance_m, speed=None, front_stop_m=None):
                 hit.data["travelled_m"] = travelled
                 hit.detail += f"（已走 {travelled:.2f} m）"
                 return hit
-            v = direction * max(0.05, min(speed, 1.5 * (goal - travelled)))
+            s = abs(speed_at(travelled)) if speed_at else speed
+            v = direction * max(0.05, min(s, 1.5 * (goal - travelled)))     # 快到終點時減速
             robot.drive(v, 0.0)
             time.sleep(ctx.dt)
             scan = ctx.scan()

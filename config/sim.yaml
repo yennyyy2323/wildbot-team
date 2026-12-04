@@ -27,7 +27,7 @@ drive:
   full_angular_speed_radps: 1.5  # (Unity) angularSpeed：全轉速 = 1.5 rad/s（約 86°/s）
   unity_timeout_seconds: 0.5     # (Unity) remoteTimeoutSeconds：0.5 秒沒指令就停車（只做參考）
   # 以下是我們自己的安全設定
-  max_linear_mps: 0.5            # drive() 的線速度上限
+  max_linear_mps: 0.6            # drive() 的線速度上限（上坡衝台階最多用到 0.6；鍵盤 I 是 0.5）
   max_angular_radps: 1.0         # drive() 的角速度上限
   send_rate_hz: 20               # 送輪速指令的頻率
   hold_seconds: 1.0              # drive() 之後超過這麼久沒有新指令 → 自動停車（看門狗）
@@ -62,15 +62,19 @@ arm:
 # ---------------- 車體幾何（任務層用）----------------
 geometry:
   # 遠端原地轉向的轉軸（= 模型原點，在車身外面），相對 laser（前方 / 左方，m）。
-  #   距離 0.265 m：由 odom 推得（odom 是把 laser 偏移量照指令角度旋轉，0.254 m / 57.3° → 0.265，無碰撞誤差）
-  #   方向：右方、略偏後（2026-12-02 debug 真實位置反推；當時有碰撞，距離 0.29 偏大，只取方向）
-  turn_pivot_forward_m: -0.01
-  turn_pivot_left_m: -0.265
+  #   2026-12-03 用 debug 真實位置、沒有碰撞的轉向反推（只供分析）：
+  #   check_robot 5b/5c 四次 0.33 m、5aR 0.31 m、task2 兩次閉迴路轉向 0.30~0.31 m，前方都約 +0.03 m
+  #   → 取 0.32 m。（舊值 0.265 m 是從 odom 推的，但那次有碰撞，odom 位置被物理推過，不準）
+  turn_pivot_forward_m: 0.03
+  turn_pivot_left_m: -0.32
   # 車身矩形（laser 座標）：[前, 後, 左, 右] 各延伸幾公尺。
-  #   來源：Assets/urdf/v6_unity_urdf_v2/v6.urdf 的零件位置（輪子前後跨 0.29 m、左右 0.21 m，
-  #   夾爪在 laser 前方約 0.30 m）+ 上面的轉軸位置；取保守值（左右各多留一點）。
-  #   繞轉軸的最大半徑約 0.58 m（左前角）。
-  footprint_m: [0.34, 0.10, 0.20, 0.13]
+  #   後 / 右：由兩次「轉到一半被右牆擋住」反推右後角位置（只供分析）：
+  #     2026-12-02 起點附近左轉卡在 38.9°、2026-12-03 check_robot 5aL 左轉卡在 35.2°
+  #     → 右後角約在 laser 後方 0.26 m、右方 0.17 m。
+  #     驗證：task2 同一條走廊左轉 32.6° 沒碰到，算出右後角離牆 6 mm，吻合。
+  #   前：夾爪，URDF 推算 0.34 m（保守）；左：0.20 m（URDF，未實測）。
+  #   （舊值 [0.34, 0.10, 0.20, 0.13] 的後方太短，淨空檢查會放行其實會撞牆的轉向）
+  footprint_m: [0.34, 0.26, 0.20, 0.17]
   # 相機畫面被夾爪遮住的區域（比例 0~1），偵測時忽略
   camera_mask: [0.33, 0.66, 0.67, 1.0]   # [x0, y0, x1, y1]
 
@@ -85,7 +89,7 @@ monitors:
   guard_sector_deg: 30           # 防撞扇形半寬
   turn_rate_radps: 0.4           # 閉迴路轉向的最大角速度
   turn_min_rate_radps: 0.12      # 接近目標時的最小角速度
-  turn_tol_deg: 3                # 轉到誤差小於幾度算完成
+  turn_tol_deg: 1.5              # 轉到誤差小於幾度算完成（3° 時 face_ramp 少轉 2.7°，爬 1.4 m 會偏 7 cm）
   turn_clear_margin_m: 0.05      # 原地轉：車身掃過的範圍離障礙物至少幾公尺
   arc_speed_mps: 0.1             # 原地轉空間不夠時，改用弧線轉向的速度
   arc_radius_m: 0.5              # 弧線半徑

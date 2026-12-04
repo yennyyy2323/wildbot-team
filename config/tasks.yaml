@@ -31,12 +31,12 @@ retry:
       on_fail:
         collision: [back_off]
     task2.climb:
-      max_tries: 2
+      max_tries: 3                 # 對應 tasks.task2.climb_speeds_mps 的三個速度
       timeout_sec: 40
       on_give_up: abort
       no_retry: [arm_rejected, disconnected, aborted, error]   # 沒對準中線（error）重試也沒用
       on_fail:
-        stuck: [back_off]
+        stuck: [wait_and_retry]    # 倒車助跑由 climb 自己做（climb_runup_m），這裡只停一下
         collision: [back_off]
 
 # ---------------- 恢復動作參數 ----------------
@@ -78,9 +78,30 @@ tasks:
     #   （車頭在 laser 前 0.34 m，所以車頭離坡道還有約 0.15 m）
     ramp_entry: [0.91, 0.18]
     ramp_heading_deg: 90.0         # 上坡方向 = 地圖 −y = 出發朝向往左 90°
-    # climb_m：從對準點往上坡方向走 1.40 m → laser 在地圖 y≈0.07，
-    #   車頭約 y −0.27、車尾約 y 0.17 ~ 0.32（看車體模型），整台車都在平台上
-    climb_m: 1.40
+    # climb_m：從對準點往上坡方向走 1.45 m → laser 在地圖 y≈0.02，
+    #   車頭約 y −0.32、車尾約 y 0.28（footprint 前 0.34 / 後 0.26），整台車都在平台（0.38 ~ −0.37）上
+    #   ⚠ 斜坡上 odom 是否只算水平距離未確認；實測後再調
+    climb_m: 1.45
     ramp_lateral_tol_m: 0.08       # 上坡前離中線最多偏多少（橋寬 0.68、車寬約 0.33）
-    climb_speed_mps: 0.12
     climb_front_stop_m: 0.05       # 上坡時前方安全距離（車身前緣再留多少，比平常小）
+    # ---- 上坡速度（2026-12-04）----
+    # 坡道起點有約 8 cm 近乎垂直的台階（bridge_new.fbx），輪子半徑約 5 cm。
+    # 0.12 m/s 兩次都卡在台階前（logs/20261203_235621_task2）；鍵盤 I（0.5 m/s）爬得上去。
+    # Unity 直接設定速度（沒有慣性），速度越快、碰撞時被往上推得越多。
+    #   2026-12-04 Unity（logs/20261204_172330_task2）：0.25 卡住、0.40 衝過 → 從 0.4 開始
+    climb_speeds_mps: [0.4, 0.5, 0.6]  # 第 1、2、3 次嘗試衝台階的速度（重試次數 = retry.steps.task2.climb.max_tries）
+    climb_runup_m: 0.25            # 第 2 次以後：先倒車這麼多當助跑距離
+    # 過了台階就降速（沒有慣性，送 0 就停，但慢一點比較好控制停車位置）。
+    # 「沿坡道進度」= laser 從對準點往上坡方向走了多少：
+    #   laser 到坡道端點（台階）約 0.49 m；後輪在 laser 後約 0.23 m（URDF），
+    #   進度 0.49 + 0.23 + 輪子半徑和台階寬 ≈ 0.80 時後輪也過了台階 → 0.85 開始降速
+    climb_slow_after_m: 0.85
+    climb_cruise_mps: 0.25         # 降速後的速度；如果在斜坡上（降速後）卡住，之後的嘗試就不降速
+    # 平台範圍（沿坡道進度）：平台 y 0.38 ~ −0.37 → 進度 1.09 ~ 1.84；
+    #   整台車在平台上 = 車尾（laser 後 0.26）≥ 1.09 且車頭（laser 前 0.34）≤ 1.84 → laser 進度 1.35 ~ 1.50
+    deck_progress_m: [1.35, 1.50]
+    # 平台檢查：LiDAR「升高」→ 命中率大降。
+    #   2026-12-04 Unity：上坡時車身一直保持水平（前方距離 = laser y + 2.0，一路吻合），
+    #   laser 到 y≈0.55（進度約 0.92）時整個 LiDAR 高過外圍的矮牆，命中從 174/180 掉到 10~14/180，
+    #   只剩門那面高牆（−x，右方 2.63 m）和兩個大骰子。所以「命中率低」= 在平台上（升高了）。
+    deck_max_hit_ratio: 0.3        # 平台上命中率要低於這個（實測 0.06～0.08；地面 ≥ 0.96）
