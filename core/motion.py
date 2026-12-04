@@ -150,17 +150,18 @@ def turn_until(ctx, predicate, step_deg=30, max_deg=360, direction=1):
 
 
 # ---------------------------------------------------------------- 直行
-def drive_distance(ctx, distance_m, speed=None, front_stop_m=None, speed_at=None):
+def drive_distance(ctx, distance_m, speed=None, front_stop_m=None, speed_at=None, low_obstacle=False):
     """直行 distance_m（負 = 倒車）。有 CollisionGuard 和 StuckDetector 監視。
 
     speed_at：可選的函式 speed_at(已走距離) -> 速度，用來在途中換速度而不停車
     （例如上坡：衝過台階用快速，過了之後降速）。沒給就全程用 speed。
+    low_obstacle：前方確定是矮牆時 True → 防撞用前輪前緣（0.11 m），否則用夾爪（保守）。
     """
     mon, robot = ctx.mon, ctx.robot
     speed = abs(speed or ctx.cfg["recovery"]["go_home"]["speed_mps"])
     direction = 1 if distance_m >= 0 else -1
     goal = abs(distance_m)
-    guard = CollisionGuard(mon, front_stop_m, ctx.geo)
+    guard = CollisionGuard(mon, front_stop_m, ctx.geo, low=low_obstacle)
     stuck = StuckDetector(mon)
     scan = ctx.scan()
     start_xy = ctx.odom_xy(scan)
@@ -206,7 +207,7 @@ def line_errors(pose, x0, y0, heading):
 
 
 def drive_line(ctx, x0, y0, heading, to_along_m, speed=None, speed_at=None, front_stop_m=None,
-               max_lateral_m=None, lateral_check=None, log_every_m=0.2):
+               max_lateral_m=None, lateral_check=None, log_every_m=0.2, low_obstacle=False):
     """沿直線前進，邊走邊修正左右偏差，直到沿線進度 ≥ to_along_m。
 
     直線：過地圖點 (x0, y0)、方向 heading（rad）。進度、偏差都用 odom 位置算
@@ -222,6 +223,7 @@ def drive_line(ctx, x0, y0, heading, to_along_m, speed=None, speed_at=None, fron
 
     max_lateral_m：偏差超過這個就立刻停車、回傳 ERROR（例如在橋上，偏太多會掉下去）。
     lateral_check(scan)：可選，回傳「另一種方法量到的左右偏差」或 None，只記在 log 裡對照（例如量側牆）。
+    low_obstacle：前方確定是矮牆時 True → 防撞用前輪前緣，否則用夾爪（保守）。
     """
     mon, robot = ctx.mon, ctx.robot
     speed = abs(speed or ctx.cfg["recovery"]["go_home"]["speed_mps"])
@@ -229,7 +231,7 @@ def drive_line(ctx, x0, y0, heading, to_along_m, speed=None, speed_at=None, fron
     k_head = float(mon.get("line_k_head", 1.5))
     max_cut = math.radians(float(mon.get("line_max_cut_deg", 10.0)))
     max_w = float(mon.get("line_max_w_radps", 0.3))
-    guard = CollisionGuard(mon, front_stop_m, ctx.geo)
+    guard = CollisionGuard(mon, front_stop_m, ctx.geo, low=low_obstacle)
     stuck = StuckDetector(mon)
     scan = ctx.scan()
     if scan.odom is None:

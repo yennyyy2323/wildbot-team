@@ -20,10 +20,20 @@ def scan_points(scan):
 
 
 # ---------------------------------------------------------------- 淨空
-def footprint(geo):
+def front_extent(geo, low=False):
+    """車頭前緣在 laser 前方多遠。
+    low=False（預設，保守）：最凸出的部位（夾爪，比矮牆高）；
+    low=True：低處（前輪 / 車身），只在確定障礙物是矮牆時用（例如停進藍色區）。"""
+    f = float(geo["footprint_m"][0])
+    if low:
+        f = float(geo.get("footprint_low_front_m", f))
+    return f
+
+
+def footprint(geo, low=False):
     """車身矩形（laser 座標）：(前, 後, 左, 右) 各延伸幾公尺 → (x_min, x_max, y_min, y_max)。"""
-    f, b, l, r = (float(v) for v in geo["footprint_m"])
-    return -b, f, -r, l
+    _f, b, l, r = (float(v) for v in geo["footprint_m"])
+    return -b, front_extent(geo, low), -r, l
 
 
 def _outside_distance(pts, rect):
@@ -34,17 +44,18 @@ def _outside_distance(pts, rect):
     return np.hypot(dx, dy)
 
 
-def turn_clearance(scan, geo, angle_rad, margin_m=0.0, step_deg=5.0):
+def turn_clearance(scan, geo, angle_rad, margin_m=0.0, step_deg=5.0, low=False):
     """原地轉 angle_rad 之前檢查：車身矩形繞「轉軸」轉過整個角度，途中會不會碰到 LiDAR 點。
 
     轉軸相對 laser：geometry.turn_pivot_forward_m / turn_pivot_left_m（sim 實測右方 0.29 m）。
     做法：車身繞 P 轉 θ ⇔ 障礙物點反向繞 P 轉 -θ，再看有沒有落進原本的矩形。
+    low：車頭用低處前緣（只在確定周圍都是矮牆時用）。
     回傳 (可以轉, 途中最近距離 m, 安全距離 m)。
     """
     pts = scan_points(scan)
     if len(pts) == 0:
         return True, math.inf, margin_m
-    rect = footprint(geo)
+    rect = footprint(geo, low)
     p = np.array([float(geo["turn_pivot_forward_m"]), float(geo["turn_pivot_left_m"])])
     n = max(2, int(abs(math.degrees(angle_rad)) / step_deg) + 2)
     worst = math.inf

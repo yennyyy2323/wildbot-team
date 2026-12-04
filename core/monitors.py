@@ -54,12 +54,15 @@ class CollisionGuard:
 
     距離是從 laser 量的，但車身會凸出去（夾爪在 laser 前方約 0.34 m），
     所以門檻 = 車身在那個方向的延伸（geometry.footprint_m）+ 安全距離（monitors.front_stop_m / rear_stop_m）。
+    前方延伸預設用最凸出的夾爪（LiDAR 分不出障礙物高低，保守）；low=True 才用前輪前緣。
     """
 
-    def __init__(self, mon, front_stop_m=None, geo=None):
+    def __init__(self, mon, front_stop_m=None, geo=None, low=False):
+        # low=True：前方確定是矮牆（例如停進藍色區）→ 車頭用低處前緣（前輪），不用夾爪
         front_ext = back_ext = 0.0
         if geo and "footprint_m" in geo:
-            front_ext, back_ext = float(geo["footprint_m"][0]), float(geo["footprint_m"][1])
+            from .perception import front_extent
+            front_ext, back_ext = front_extent(geo, low), float(geo["footprint_m"][1])
         self.front = front_ext + float(front_stop_m if front_stop_m is not None else mon["front_stop_m"])
         self.rear = back_ext + float(mon["rear_stop_m"])
         self.half = float(mon["guard_sector_deg"])

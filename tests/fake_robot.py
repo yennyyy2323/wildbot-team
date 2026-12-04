@@ -45,7 +45,9 @@ class FakeRobot:
         # 車身與轉軸用 sim.yaml 的設定（跟 core 的淨空檢查一致）
         pivot_in_laser = np.array([float(geo["turn_pivot_forward_m"]), float(geo["turn_pivot_left_m"])])
         self.laser_from_pivot = -pivot_in_laser
-        f, b, l, r = (float(v) for v in geo["footprint_m"])
+        # 假場地的牆都是矮牆：碰撞用「低處」前緣（前輪），跟 Unity 一樣夾爪會伸到矮牆上方
+        _f, b, l, r = (float(v) for v in geo["footprint_m"])
+        f = float(geo.get("footprint_low_front_m", _f))
         xs = np.linspace(-b, f, 25)
         ys = np.linspace(-r, l, 15)
         self.perimeter = np.array([(x, -r) for x in xs] + [(x, l) for x in xs] +

@@ -87,9 +87,10 @@ class CoreTests(unittest.TestCase):
         ctx = make_ctx(self.robot)
         r = motion.drive_distance(ctx, 2.0, 0.2)
         p = self.robot.true_pose()
-        print(f"\n  衝向牆：{r.short()}，laser 停在 x={p.x:.2f}（牆在 1.85，車頭在 laser 前 0.34）")
+        front = float(self.robot.cfg["geometry"]["footprint_m"][0])    # 夾爪（保守）
+        print(f"\n  衝向牆：{r.short()}，laser 停在 x={p.x:.2f}（牆在 1.85，夾爪在 laser 前 {front}）")
         self.assertEqual(r.reason, Fail.COLLISION)
-        self.assertLess(p.x + 0.34, 1.85 - 0.05)                 # 車頭（夾爪）沒碰到牆
+        self.assertLess(p.x + front, 1.85 - 0.05)                # 車頭（夾爪）沒碰到牆
         self.assertEqual(self.robot.blocked_steps, 0)
 
     def test_retry_with_recovery(self):
