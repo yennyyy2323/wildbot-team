@@ -148,7 +148,19 @@ class CoreTests(unittest.TestCase):
         # 升高區：laser 在 y 0.55 ~ -0.55 的橋上時高過矮牆，只看得到 x=-2.15 那面高牆（walls[3]）
         high = [(0.11, 0.91, -0.55, 0.55)]
         self.robot = FakeRobot(walls=walls, start=(1.416, 1.648, math.pi), steps=lip, high_zones=high, tall_walls=[3])
-        task = Task2Bridge(self.robot)
+        robot = self.robot
+
+        class BiasedTask(Task2Bridge):
+            # 重現 Unity（logs/20261204_181253_task2）：face_ramp 結束時真實朝向其實多轉了約 3°（往右偏），
+            # 但 ctx.heading 不知道 → 直走上坡會一路往右偏。這裡偷偷把假機器人轉 −3°（odom yaw 也跟著，跟 Unity 一樣）
+            def face_ramp(self, ctx, attempt):
+                r = super().face_ramp(ctx, attempt)
+                with robot.lock:
+                    robot.yaw -= math.radians(3)
+                    robot.odom_yaw -= math.radians(3)
+                return r
+
+        task = BiasedTask(self.robot)
         report = task.run()
         p = self.robot.true_pose()
         print(f"\n  任務 2（假場地）：{report['result']}，計分點 {list(report['checkpoints'])}，"
@@ -170,6 +182,8 @@ class CoreTests(unittest.TestCase):
         self.assertIn("off_bridge", report["checkpoints"])
         # 平台上的位置（climb 結束時記在 journal）：對準點地圖 (0.51, 1.47) 往 -y 走 1.45 → y≈0.02
         self.assertAlmostEqual(climbs[-1]["data"]["progress_m"], 1.45, delta=0.05)
+        print(f"  上平台時左右偏 {climbs[-1]['data']['lateral_m']:+.3f} m（朝向偷偏 3°，climb 用 drive_line 修正）")
+        self.assertLess(abs(climbs[-1]["data"]["lateral_m"]), 0.04)
         # 下橋後：drive_line 要把左右偏差修回中線；進度 2.89 → laser y = 1.47 - 2.89 = -1.42
         print(f"  下橋後 laser ({p.x:.3f}, {p.y:.3f})，預期 (0.51, -1.42)")
         self.assertAlmostEqual(p.x, 0.51, delta=0.03)        # 左右（橋中線）誤差要小，不然會掉下橋

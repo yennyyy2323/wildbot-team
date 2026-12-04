@@ -133,25 +133,29 @@ class Task2Bridge(TaskStateMachine):
         if ctx.memory.get("climb_stuck_on_slope"):
             cruise = fast                   # 上次在斜坡（降速後）卡住 → 這次全程用快速
         cruise = min(cruise, fast)
-        start_progress = progress
 
-        def speed_at(travelled):
+        def speed_at(along):
             # 還沒過台階：快速衝；過了：降速
-            return fast if start_progress + travelled < slow_after else cruise
+            return fast if along < slow_after else cruise
 
-        remaining = climb_m - progress
-        ctx.log.info("上坡第 %d 次：從沿坡道 %.2f m 走到 %.2f m；%.2f m/s 衝台階，進度 %.2f m 以後 %.2f m/s",
-                     attempt, progress, climb_m, fast, slow_after, cruise)
-        r = motion.drive_distance(ctx, remaining, fast, front_stop_m=float(p["climb_front_stop_m"]),
-                                  speed_at=speed_at)
-        reached = start_progress + r.data.get("travelled_m", 0.0)
+        # 沿坡道中線開（drive_line 邊走邊修左右偏差）。
+        # 2026-12-04：對準時朝向差 3° 左右，用直走上坡一路往右偏到 −0.09 m（logs/20261204_181253_task2）。
+        # 輪子撞台階那一段（climb_no_steer_m）不轉向，避免一邊撞一邊轉；過了台階再修。
+        ex, ey = self.ramp_entry_map(ctx)
+        no_steer = tuple(float(v) for v in p["climb_no_steer_m"])
+        ctx.log.info("上坡第 %d 次：從沿坡道 %.2f m 走到 %.2f m；%.2f m/s 衝台階，進度 %.2f m 以後 %.2f m/s；"
+                     "進度 %.2f~%.2f m 不轉向", attempt, progress, climb_m, fast, slow_after, cruise, *no_steer)
+        r = motion.drive_line(ctx, ex, ey, h, climb_m, fast, speed_at=speed_at,
+                              front_stop_m=float(p["climb_front_stop_m"]),
+                              max_lateral_m=float(p["bridge_max_lateral_m"]), no_steer=no_steer)
+        reached = r.data.get("along_m", progress)
         if not r.ok:
             if r.reason == Fail.STUCK and reached >= slow_after:
                 ctx.memory["climb_stuck_on_slope"] = True
                 ctx.log.warning("降速後在斜坡上卡住（進度 %.2f m）：下次全程用快速", reached)
             r.data.update(progress_m=reached, speed_mps=fast)
             return r
-        return self.check_on_deck(ctx, f"上坡 {remaining:.2f} m 完成（衝台階 {fast:.2f} m/s）")
+        return self.check_on_deck(ctx, f"上坡到 {reached:.2f} m（衝台階 {fast:.2f} m/s，左右偏 {r.data['lateral_m']:+.3f} m）")
 
     @staticmethod
     def hit_ratio(scan):
@@ -183,18 +187,29 @@ class Task2Bridge(TaskStateMachine):
         return StepResult.success(detail, **data)
 
     # ---------- 過橋、下橋 ----------
-    def door_wall(self, scan):
+    def door_wall(self, ctx, scan):
         """在橋上時 LiDAR 高過外圍矮牆，只剩右側（−x）門那面高牆看得到。
-        回傳 (laser 到門牆的垂直距離, 牆在 laser 座標的方向角) 或 (None, None)。"""
+        回傳 (laser 到門牆的垂直距離, 牆在 laser 座標的方向角) 或 (None, None)。
+
+        合理範圍過濾（2026-12-04：下橋時右側掃到別的東西，算出 −1.425 m 的假偏差）：
+        - 直線度 ≥ 0.95、至少 4 點
+        - 牆要跟車頭大致平行（|方向角| ≤ door_wall_max_angle_deg）
+        - 由距離算出的 laser x 要在橋中線 ±door_wall_max_offset_m 內（橋寬 0.8，超過就不是門牆）
+        """
         dist, ang, lin, n = wall_distance(scan, -90.0, 20.0, 4.0)
         if dist is None or lin < 0.95 or n < 4:
+            return None, None
+        if abs(math.degrees(ang)) > float(self.params["door_wall_max_angle_deg"]):
+            return None, None
+        ex, _ = self.ramp_entry_map(ctx)
+        if abs(float(self.params["door_wall_x"]) + dist - ex) > float(self.params["door_wall_max_offset_m"]):
             return None, None
         return dist, ang
 
     def lateral_from_door_wall(self, ctx, scan):
         """用門牆量左右偏差（只拿來跟 odom 對照，記在 log）。
         門牆沿地圖 y 方向、在 x = door_wall_x；上坡方向是 −y，右邊就是 −x。"""
-        dist, _ = self.door_wall(scan)
+        dist, _ = self.door_wall(ctx, scan)
         if dist is None:
             return None
         ex, _ = self.ramp_entry_map(ctx)
@@ -204,7 +219,7 @@ class Task2Bridge(TaskStateMachine):
     def correct_heading_from_door_wall(self, ctx):
         """用門牆的方向修正朝向估計（牆沿地圖 y 方向）。
         牆在 laser 座標的方向角 = (π/2 − 車頭朝向) 取 mod π → 車頭朝向 = π/2 − 角度（再取最接近目前估計的那個）。"""
-        dist, ang = self.door_wall(ctx.scan())
+        dist, ang = self.door_wall(ctx, ctx.scan())
         if ang is None:
             ctx.log.info("門牆看不清楚，不修正朝向")
             return

@@ -207,7 +207,8 @@ def line_errors(pose, x0, y0, heading):
 
 
 def drive_line(ctx, x0, y0, heading, to_along_m, speed=None, speed_at=None, front_stop_m=None,
-               max_lateral_m=None, lateral_check=None, log_every_m=0.2, low_obstacle=False):
+               max_lateral_m=None, lateral_check=None, log_every_m=0.2, low_obstacle=False,
+               no_steer=None):
     """沿直線前進，邊走邊修正左右偏差，直到沿線進度 ≥ to_along_m。
 
     直線：過地圖點 (x0, y0)、方向 heading（rad）。進度、偏差都用 odom 位置算
@@ -224,6 +225,8 @@ def drive_line(ctx, x0, y0, heading, to_along_m, speed=None, speed_at=None, fron
     max_lateral_m：偏差超過這個就立刻停車、回傳 ERROR（例如在橋上，偏太多會掉下去）。
     lateral_check(scan)：可選，回傳「另一種方法量到的左右偏差」或 None，只記在 log 裡對照（例如量側牆）。
     low_obstacle：前方確定是矮牆時 True → 防撞用前輪前緣，否則用夾爪（保守）。
+    no_steer=(lo, hi)：沿線進度在這個範圍內不轉向（角速度 0），例如輪子正在撞上坡道台階時。
+      這段期間朝向估計照樣用 odom 航向校正。
     """
     mon, robot = ctx.mon, ctx.robot
     speed = abs(speed or ctx.cfg["recovery"]["go_home"]["speed_mps"])
@@ -276,6 +279,8 @@ def drive_line(ctx, x0, y0, heading, to_along_m, speed=None, speed_at=None, fron
                 return hit
             want = heading - max(-max_cut, min(max_cut, math.atan(k_lat * lateral)))
             w = max(-max_w, min(max_w, k_head * wrap_rad(want - est)))
+            if no_steer and no_steer[0] <= along < no_steer[1]:
+                w = 0.0
             s = abs(speed_at(along)) if speed_at else speed
             v = max(0.05, min(s, 1.5 * (to_along_m - along)))
             robot.drive(v, w)
