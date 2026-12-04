@@ -181,6 +181,33 @@ def wall_angle(scan, center_deg=0.0, half_width_deg=30.0, max_range_m=3.0):
     return ang, linearity, len(pts)
 
 
+def wall_distance(scan, center_deg, half_width_deg=15.0, max_range_m=4.0):
+    """扇形內的點擬合成直線，回傳 (laser 到這條牆的垂直距離 m, 牆的方向角 rad, 直線度, 點數)。
+
+    垂直距離跟車子朝向無關（車子歪一點也量得準），適合用側牆量左右位置。點太少回傳 (None, None, 0, n)。
+    """
+    pts = []
+    for i in scan.valid_indices():
+        a = scan.angles_deg[i]
+        if abs((a - center_deg + 180) % 360 - 180) <= half_width_deg and scan.ranges[i] <= max_range_m:
+            r = math.radians(a)
+            pts.append((scan.ranges[i] * math.cos(r), scan.ranges[i] * math.sin(r)))
+    if len(pts) < 4:
+        return None, None, 0.0, len(pts)
+    pts = np.asarray(pts)
+    mean = pts.mean(axis=0)
+    c = pts - mean
+    w, v = np.linalg.eigh(c.T @ c)
+    d = v[:, 1]
+    dist = abs(mean[0] * d[1] - mean[1] * d[0])           # 原點（laser）到直線的距離
+    ang = math.atan2(d[1], d[0])
+    if ang > math.pi / 2:
+        ang -= math.pi
+    elif ang <= -math.pi / 2:
+        ang += math.pi
+    return float(dist), ang, float(1 - w[0] / max(w[1], 1e-9)), len(pts)
+
+
 # ---------------------------------------------------------------- 影像
 def apply_camera_mask(image, geo):
     """把夾爪遮住的區域塗黑（geometry.camera_mask = [x0, y0, x1, y1] 比例）。回傳新影像。"""

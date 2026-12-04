@@ -69,6 +69,19 @@ class CoreTests(unittest.TestCase):
         self.assertTrue(arc.ok, arc.short())
         self.assertEqual(self.robot.blocked_steps, 0)
 
+    def test_drive_line_fixes_lateral(self):
+        # 像 Unity 上平台後：laser 偏右 6 cm（x=0.45，中線 0.51），朝向估計還差 2°
+        self.robot = FakeRobot(walls=UNITY_LIKE_WALLS[:4], start=(0.45, 0.0, -math.pi / 2))
+        ctx = make_ctx(self.robot)
+        ctx.heading = -math.pi / 2 - math.radians(2)
+        r = motion.drive_line(ctx, 0.51, 0.0, -math.pi / 2, 1.2, 0.25, max_lateral_m=0.12)
+        p = self.robot.true_pose()
+        print(f"\n  drive_line：{r.short()}，真實 laser ({p.x:.3f}, {p.y:.3f})，朝向 {p.yaw_deg:.1f}°")
+        self.assertTrue(r.ok, r.short())
+        self.assertAlmostEqual(p.x, 0.51, delta=0.02)
+        self.assertAlmostEqual(p.y, -1.2, delta=0.03)
+        self.assertEqual(self.robot.blocked_steps, 0)
+
     def test_drive_stops_before_wall(self):
         self.robot = FakeRobot(walls=UNITY_LIKE_WALLS, start=(0.6, 0.0, 0.0))
         ctx = make_ctx(self.robot)
@@ -153,9 +166,13 @@ class CoreTests(unittest.TestCase):
         self.assertGreater(self.robot.step_blocked, 0)
         self.assertAlmostEqual(self.robot.max_speed_on_step, 0.5, delta=0.01)   # 前後輪都用 0.5 過台階
         self.assertLess(climbs[-1]["data"]["hit_ratio"], 0.3)  # 平台檢查：LiDAR 升高
-        # 預期終點：對準點 (起點座標 0.91, 0.18) → 地圖 (0.51, 1.47)，再往 -y 走 1.45 → (0.51, 0.02)
-        self.assertAlmostEqual(p.x, 0.51, delta=0.08)        # 左右（橋中線）誤差要小，不然會掉下橋
-        self.assertAlmostEqual(p.y, 0.02, delta=0.10)
+        self.assertIn("off_bridge", report["checkpoints"])
+        # 平台上的位置（climb 結束時記在 journal）：對準點地圖 (0.51, 1.47) 往 -y 走 1.45 → y≈0.02
+        self.assertAlmostEqual(climbs[-1]["data"]["progress_m"], 1.45, delta=0.05)
+        # 下橋後：drive_line 要把左右偏差修回中線；進度 2.89 → laser y = 1.47 - 2.89 = -1.42
+        print(f"  下橋後 laser ({p.x:.3f}, {p.y:.3f})，預期 (0.51, -1.42)")
+        self.assertAlmostEqual(p.x, 0.51, delta=0.03)        # 左右（橋中線）誤差要小，不然會掉下橋
+        self.assertAlmostEqual(p.y, -1.42, delta=0.05)
         self.assertEqual(self.robot.blocked_steps, 0)
         # go_home（回起點）屬於之後的子任務：起點貼牆，通用 go_home 不一定進得去，到時改成任務專用路線再測
 

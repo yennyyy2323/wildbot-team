@@ -1,8 +1,9 @@
 """任務 2：自主上橋 → 過橋 → 下橋 → 回起點。
 
-目前只完成第一個子任務「導航到橋上」：
-    leave_start → go_to_ramp → face_ramp → climb（計分點 on_bridge）→ DONE
-之後再加：cross → descend → return_home → park。
+目前完成：
+    leave_start → go_to_ramp → face_ramp → climb（計分點 on_bridge）
+    → cross_descend（計分點 off_bridge）→ DONE
+之後再加：u_turn → lane → park（回藍色起點區）。
 
 參數在 config/tasks.yaml 的 tasks.task2（⚠ 橋的入口 / 方向待俯視截圖確認）。
 座標用「起點座標系」：x = 出發時車頭方向，y = 出發時的左方（m），由 ctx.start_frame_to_map() 換算。
@@ -15,6 +16,7 @@ from __future__ import annotations
 import math
 
 from core import motion
+from core.perception import wall_distance
 from core.result import Fail, StepResult
 from core.task_base import DONE, State, TaskStateMachine
 
@@ -27,7 +29,8 @@ class Task2Bridge(TaskStateMachine):
             State("leave_start", self.leave_start, next="go_to_ramp"),
             State("go_to_ramp", self.go_to_ramp, next="face_ramp"),
             State("face_ramp", self.face_ramp, next="climb"),
-            State("climb", self.climb, next=DONE, checkpoint="on_bridge"),
+            State("climb", self.climb, next="cross_descend", checkpoint="on_bridge"),
+            State("cross_descend", self.cross_descend, next=DONE, checkpoint="off_bridge"),
         ]
 
     # ---------- 共用 ----------
@@ -60,11 +63,7 @@ class Task2Bridge(TaskStateMachine):
     def ramp_errors(self, ctx, pose):
         """目前 laser 相對「坡道中線」的誤差：(沿坡道前進了多少, 左右偏多少（左正）)。"""
         ex, ey = self.ramp_entry_map(ctx)
-        h = self.ramp_heading(ctx)
-        dx, dy = pose.x - ex, pose.y - ey
-        along = dx * math.cos(h) + dy * math.sin(h)
-        lateral = -dx * math.sin(h) + dy * math.cos(h)
-        return along, lateral
+        return motion.line_errors(pose, ex, ey, self.ramp_heading(ctx))
 
     def go_to_ramp(self, ctx, attempt):
         """開到「轉向前的點」：原地轉是繞右側的轉軸，轉完 laser 會移位，
@@ -181,4 +180,86 @@ class Task2Bridge(TaskStateMachine):
                                       f"（應在 {lo:.2f} ~ {hi:.2f}）", **data)
         if ratio > max_ratio:
             return StepResult.failure(Fail.ERROR, f"LiDAR 命中 {ratio:.0%}，看起來沒有升高（不在平台上？）", **data)
+        return StepResult.success(detail, **data)
+
+    # ---------- 過橋、下橋 ----------
+    def door_wall(self, scan):
+        """在橋上時 LiDAR 高過外圍矮牆，只剩右側（−x）門那面高牆看得到。
+        回傳 (laser 到門牆的垂直距離, 牆在 laser 座標的方向角) 或 (None, None)。"""
+        dist, ang, lin, n = wall_distance(scan, -90.0, 20.0, 4.0)
+        if dist is None or lin < 0.95 or n < 4:
+            return None, None
+        return dist, ang
+
+    def lateral_from_door_wall(self, ctx, scan):
+        """用門牆量左右偏差（只拿來跟 odom 對照，記在 log）。
+        門牆沿地圖 y 方向、在 x = door_wall_x；上坡方向是 −y，右邊就是 −x。"""
+        dist, _ = self.door_wall(scan)
+        if dist is None:
+            return None
+        ex, _ = self.ramp_entry_map(ctx)
+        # 上坡方向 −y 時，「左」= +x，所以左右偏 = laser x − 中線 x
+        return float(self.params["door_wall_x"]) + dist - ex
+
+    def correct_heading_from_door_wall(self, ctx):
+        """用門牆的方向修正朝向估計（牆沿地圖 y 方向）。
+        牆在 laser 座標的方向角 = (π/2 − 車頭朝向) 取 mod π → 車頭朝向 = π/2 − 角度（再取最接近目前估計的那個）。"""
+        dist, ang = self.door_wall(ctx.scan())
+        if ang is None:
+            ctx.log.info("門牆看不清楚，不修正朝向")
+            return
+        cand = math.pi / 2 - ang
+        diff = math.atan2(math.sin(cand - ctx.heading), math.cos(cand - ctx.heading))
+        diff = (diff + math.pi / 2) % math.pi - math.pi / 2          # 牆線方向有 180° 的模糊
+        if abs(math.degrees(diff)) > 8:
+            ctx.log.warning("門牆算出的朝向跟估計差 %+.1f°，太大，不採用", math.degrees(diff))
+            return
+        ctx.log.info("用門牆修正朝向：%+.1f°（門牆距離 %.3f m）", math.degrees(diff), dist)
+        ctx.heading += diff
+
+    def cross_descend(self, ctx, attempt):
+        """沿橋中線（對準點那條線）一路開到車尾離開另一端的坡道。
+
+        - 左右偏差用 odom 修（drive_line）；門牆量到的偏差一起記在 log 對照
+        - 偏差超過 bridge_max_lateral_m 立刻停（會掉下橋）
+        - 每次重試速度加快（descend_speeds_mps），從目前位置接著走
+        - 停車後確認：LiDAR 命中率恢復（回到地面）、正前方距離 ≈ 預期（用下牆確認位置）
+        """
+        p = self.params
+        speeds = [float(v) for v in p["descend_speeds_mps"]]
+        speed = speeds[min(attempt, len(speeds)) - 1]
+        ex, ey = self.ramp_entry_map(ctx)
+        h = self.ramp_heading(ctx)
+        end = float(p["descend_end_m"])
+        if attempt == 1:
+            self.correct_heading_from_door_wall(ctx)
+        along, lateral = self.ramp_errors(ctx, ctx.pose())
+        ctx.log.info("過橋下橋第 %d 次：沿坡道 %.2f → %.2f m，速度 %.2f m/s，目前左右偏 %+.3f m",
+                     attempt, along, end, speed, lateral)
+        r = motion.drive_line(ctx, ex, ey, h, end, speed,
+                              front_stop_m=float(p.get("descend_front_stop_m", 0.10)),
+                              max_lateral_m=float(p["bridge_max_lateral_m"]),
+                              lateral_check=lambda scan: self.lateral_from_door_wall(ctx, scan))
+        if not r.ok:
+            return r
+        return self.check_off_bridge(ctx, r.detail)
+
+    def check_off_bridge(self, ctx, detail):
+        """確認下橋了：LiDAR 命中率恢復（又看得到矮牆）；正前方距離跟預期比較（記錄位置誤差）。"""
+        ctx.sleep(0.5)
+        scan = ctx.scan()
+        along, lateral = self.ramp_errors(ctx, ctx.pose())
+        ratio = self.hit_ratio(scan)
+        need = float(self.params["ground_min_hit_ratio"])
+        front = scan.front_distance(3)
+        expected = float(self.params["far_wall_along_m"]) - along
+        data = {"along_m": along, "lateral_m": lateral, "hit_ratio": ratio,
+                "front_m": front, "expected_front_m": expected}
+        ctx.log.info("下橋檢查：沿坡道 %.2f m，左右偏 %+.3f m；LiDAR 命中 %.0f%%（地面應 ≥ %.0f%%）；"
+                     "正前方 %.2f m（預期 %.2f，差 %+.2f）",
+                     along, lateral, ratio * 100, need * 100, front, expected, front - expected)
+        if ratio < need:
+            return StepResult.failure(Fail.ERROR, f"LiDAR 命中 {ratio:.0%}，看起來還在橋上", **data)
+        if not math.isfinite(front) or abs(front - expected) > 0.15:
+            ctx.log.warning("正前方距離跟預期差很多：odom 位置可能有誤差（先不中止）")
         return StepResult.success(detail, **data)

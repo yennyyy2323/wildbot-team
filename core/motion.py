@@ -198,6 +198,96 @@ def drive_distance(ctx, distance_m, speed=None, front_stop_m=None, speed_at=None
     return StepResult.success(f"走了 {direction * travelled:+.2f} m", travelled_m=travelled)
 
 
+def line_errors(pose, x0, y0, heading):
+    """pose 相對「過 (x0, y0)、方向 heading 的直線」：(沿線前進了多少, 左右偏多少（左正）)。"""
+    dx, dy = pose.x - x0, pose.y - y0
+    c, s = math.cos(heading), math.sin(heading)
+    return dx * c + dy * s, -dx * s + dy * c
+
+
+def drive_line(ctx, x0, y0, heading, to_along_m, speed=None, speed_at=None, front_stop_m=None,
+               max_lateral_m=None, lateral_check=None, log_every_m=0.2):
+    """沿直線前進，邊走邊修正左右偏差，直到沿線進度 ≥ to_along_m。
+
+    直線：過地圖點 (x0, y0)、方向 heading（rad）。進度、偏差都用 odom 位置算
+    （模擬器 odom 位置是實際速度積分，2026-12-04 在橋上量到跟真實位置只差 2 mm）。
+
+    控制（只用比例控制，參數在 monitors.line_*）：
+      想要的朝向 = 直線方向 − atan(k_lat × 左右偏差)（偏左就往右切回來，最多切 line_max_cut_deg）
+      角速度 = k_head × (想要的朝向 − 目前朝向)，限制在 ±line_max_w_radps
+    目前朝向 = 出發時的 ctx.heading + odom yaw 的變化量 + 偏差修正
+      （odom yaw 是指令累加；沒有碰撞時跟實際只差 1~3%，修正用的小角度夠準）。
+      偏差修正：每走 line_course_m，用 odom 位置算「實際走的方向」（航向），慢慢把估計拉過去。
+      不這樣做的話，出發時朝向估計差 2° 就會一直偏 1~2 cm。走完會更新 ctx.heading。
+
+    max_lateral_m：偏差超過這個就立刻停車、回傳 ERROR（例如在橋上，偏太多會掉下去）。
+    lateral_check(scan)：可選，回傳「另一種方法量到的左右偏差」或 None，只記在 log 裡對照（例如量側牆）。
+    """
+    mon, robot = ctx.mon, ctx.robot
+    speed = abs(speed or ctx.cfg["recovery"]["go_home"]["speed_mps"])
+    k_lat = float(mon.get("line_k_lat", 3.0))
+    k_head = float(mon.get("line_k_head", 1.5))
+    max_cut = math.radians(float(mon.get("line_max_cut_deg", 10.0)))
+    max_w = float(mon.get("line_max_w_radps", 0.3))
+    guard = CollisionGuard(mon, front_stop_m, ctx.geo)
+    stuck = StuckDetector(mon)
+    scan = ctx.scan()
+    if scan.odom is None:
+        return StepResult.failure(Fail.ERROR, "drive_line 需要 odom 位置（實機要改用其他定位）")
+    h0, yaw0 = ctx.heading, scan.odom.yaw
+    est = h0
+    bias = 0.0                                   # 朝向估計的偏差修正（由航向估出來）
+    course_m = float(mon.get("line_course_m", 0.1))
+    gain = float(mon.get("line_course_gain", 0.3))
+    seg = (scan.odom.x, scan.odom.y, 0.0)        # 航向量測的起點 (x, y, 當時的 odom yaw 變化量)
+    next_log = None
+    along = lateral = 0.0
+    w = 0.0
+    try:
+        while True:
+            ctx.check()
+            dyaw = wrap_rad(scan.odom.yaw - yaw0)
+            moved = math.hypot(scan.odom.x - seg[0], scan.odom.y - seg[1])
+            if moved >= course_m:
+                # 這一段實際走的方向 vs 這一段的平均朝向估計 → 慢慢修正偏差
+                course = math.atan2(scan.odom.y - seg[1], scan.odom.x - seg[0])
+                mid = wrap_rad(h0 + bias + (dyaw + seg[2]) / 2)
+                bias += gain * wrap_rad(course - mid)
+                seg = (scan.odom.x, scan.odom.y, dyaw)
+            est = wrap_rad(h0 + bias + dyaw)
+            along, lateral = line_errors(scan.odom, x0, y0, heading)
+            if next_log is None or along >= next_log:
+                other = lateral_check(scan) if lateral_check else None
+                ctx.log.info("  沿線 %.2f / %.2f m，左右偏 %+.3f m%s，朝向誤差 %+.1f°，角速度 %+.2f",
+                             along, to_along_m, lateral,
+                             f"（另一種量法 {other:+.3f}）" if other is not None else "",
+                             math.degrees(wrap_rad(est - heading)), w)
+                next_log = along + log_every_m
+            if max_lateral_m is not None and abs(lateral) > max_lateral_m:
+                return StepResult.failure(Fail.ERROR, f"左右偏 {lateral:+.2f} m 超過 ±{max_lateral_m:.2f}，停車",
+                                          along_m=along, lateral_m=lateral)
+            if along >= to_along_m - 0.01:
+                break
+            hit = guard.check(scan, 1)
+            if hit:
+                hit.data.update(along_m=along, lateral_m=lateral)
+                return hit
+            want = heading - max(-max_cut, min(max_cut, math.atan(k_lat * lateral)))
+            w = max(-max_w, min(max_w, k_head * wrap_rad(want - est)))
+            s = abs(speed_at(along)) if speed_at else speed
+            v = max(0.05, min(s, 1.5 * (to_along_m - along)))
+            robot.drive(v, w)
+            time.sleep(ctx.dt)
+            scan = ctx.scan()
+            if stuck.update(v, scan):
+                return StepResult.failure(Fail.STUCK, f"卡住：有送 {v:+.2f} m/s 但位置沒變（沿線 {along:.2f} m）",
+                                          along_m=along, lateral_m=lateral)
+    finally:
+        robot.stop()
+        ctx.heading = est                    # 把邊走邊修的轉角加進朝向估計
+    return StepResult.success(f"沿線走到 {along:.2f} m，左右偏 {lateral:+.3f} m", along_m=along, lateral_m=lateral)
+
+
 def heading_to_face(ctx, pose, x, y, iters=6):
     """要轉到哪個朝向，轉完之後 laser 才會「正對」目標 (x, y)。
 

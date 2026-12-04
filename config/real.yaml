@@ -95,6 +95,13 @@ monitors:
   turn_min_rate_radps: 0.12
   turn_tol_deg: 3
   turn_clear_margin_m: 0.05
+  # drive_line（沿直線開、邊走邊修左右偏差）
+  line_k_lat: 3.0                # 偏 1 cm → 想切回來的角度 atan(0.03) ≈ 1.7°
+  line_k_head: 1.5               # 角速度 = k_head × 朝向誤差（rad）
+  line_max_cut_deg: 10           # 最多斜切幾度切回直線（在橋上不要太猛）
+  line_max_w_radps: 0.3          # 修正用的角速度上限
+  line_course_m: 0.1             # 每走多遠用 odom 航向校正一次朝向估計
+  line_course_gain: 0.3          # 每次校正拉過去多少（0~1）
   arc_speed_mps: 0.1
   arc_radius_m: 0.5
   arc_side_stop_m: 0.08          # 弧線轉向：外側車身邊緣再留多少

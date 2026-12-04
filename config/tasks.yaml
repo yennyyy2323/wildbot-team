@@ -30,6 +30,14 @@ retry:
       timeout_sec: 60
       on_fail:
         collision: [back_off]
+    task2.cross_descend:
+      max_tries: 3                 # 對應 tasks.task2.descend_speeds_mps
+      timeout_sec: 40
+      on_give_up: abort
+      no_retry: [arm_rejected, disconnected, aborted, error]   # 偏太多（error）不重試，避免掉下橋
+      on_fail:
+        stuck: [wait_and_retry]
+        collision: [wait_and_retry]
     task2.climb:
       max_tries: 3                 # 對應 tasks.task2.climb_speeds_mps 的三個速度
       timeout_sec: 40
@@ -105,3 +113,16 @@ tasks:
     #   laser 到 y≈0.55（進度約 0.92）時整個 LiDAR 高過外圍的矮牆，命中從 174/180 掉到 10~14/180，
     #   只剩門那面高牆（−x，右方 2.63 m）和兩個大骰子。所以「命中率低」= 在平台上（升高了）。
     deck_max_hit_ratio: 0.3        # 平台上命中率要低於這個（實測 0.06～0.08；地面 ≥ 0.96）
+    # ---- 過橋、下橋（cross_descend）----
+    # 沿同一條中線（對準點、上坡方向）繼續開。「沿坡道進度」從對準點算：
+    #   另一端地面 y≈−1.01 → 進度 1.47 + 1.01 = 2.48；車尾（俯視外形，laser 後約 0.305 m）再離開 0.10 m
+    #   → laser 進度 2.48 + 0.305 + 0.10 ≈ 2.89（laser 在地圖 y≈−1.42，車頭離下牆 y=−2 約 0.38 m）
+    descend_end_m: 2.89
+    descend_speeds_mps: [0.25, 0.4, 0.5]  # 每次嘗試的速度（下坡卡住就加速）
+    descend_front_stop_m: 0.10
+    bridge_max_lateral_m: 0.12     # 在橋上左右偏超過這個就停車（橋寬 0.8、車寬 0.37，各邊約 0.21）
+    ground_min_hit_ratio: 0.8      # 回到地面：LiDAR 命中率要恢復（地面實測 ≥ 0.96）
+    far_wall_along_m: 3.47         # 下牆 y=−2 在中線上的進度（1.47 + 2.0；face_ramp 時正前方實測 3.46）
+    # 門那面高牆（−x 側）的地圖 x：在橋上量左右偏差用（只記 log 對照）
+    #   2026-12-04 平台上右側垂直距離 2.593、真實 laser x 0.450 → 牆在 x ≈ −2.143
+    door_wall_x: -2.143
