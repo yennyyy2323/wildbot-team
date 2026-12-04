@@ -11,3 +11,7 @@ __pycache__/
 # 系統雜檔
 .DS_Store
 Thumbs.db
+
+# YOLO 權重和訓練輸出（檔案大，各自下載 / 訓練）
+models/*.pt
+runs/

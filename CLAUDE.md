@@ -56,7 +56,10 @@
 - Windows 11、PowerShell。
 - Python 3.12，虛擬環境在專案根目錄 .venv/。
   - 執行方式：`.\.venv\Scripts\python.exe <腳本>`（或先 `.\.venv\Scripts\Activate.ps1`）。
-- .venv 已安裝：numpy、scipy、Pillow、opencv-python、matplotlib、PyYAML。ultralytics 等做 YOLO 時再裝。
+- .venv 已安裝：numpy、scipy、Pillow、opencv-python、matplotlib、PyYAML。
+  2026-12-04 經同意加裝（任務 1 用 YOLO）：torch 2.11.0+cu128、torchvision 0.26.0+cu128（RTX 5060 Laptop 8 GB，
+  50 系列要 CUDA 12.8 版：`pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128`）、
+  ultralytics 8.4.226。yolov8n 在 GPU 推論 640×480 約 28 ms。組員電腦沒有 NVIDIA GPU 就裝 CPU 版。
 - 組員設定步驟見 wildbot_workspace/team/README.md。
 
 ## 已實測確認的參數（測試後填寫）
@@ -81,7 +84,13 @@
 - **相機畫面是車子前方（夾爪那一側），但下方中央約 1/3 被夾爪遮住**，辨識時要遮掉這一塊。
   Play 剛開始手臂可能還在晃，拍照前先等 1～2 秒。
 - LiDAR：180 條、間隔 2°、0.05～10 m；Unity 原始角度右正，robot.py 已轉成左正（0° = 前方）。
-- 手臂（模擬）：預設 30/150/50，5 秒後誤差約 1.2°。各軸正方向：?（待測）
+- 手臂（模擬）：預設 30/150/50，5 秒後誤差約 1.2°。
+  各軸（2026-12-04 arm_probe 相機畫面初判，logs/20261204_220409_arm_probe/arm_poses.jpg；側面還沒確認）：
+  - axis1（大臂）：60 → 90 → 120 夾爪往下、往車子收，120 完全離開畫面；0 時夾爪伸到前方地面（約 0.5 m 外），
+    −30 也離開畫面（方向待側面確認）。⚠ axis1 ≤ 0 夾爪可能碰地。
+  - axis2（小臂 / 手腕）：60 夾爪幾乎離開畫面（只剩底座）、100 夾爪板子立起來、130 跟預設差不多。
+  - gripper：0 合起來、50 半開（預設）、100 全開、150 爪子往外下翻。**數字越大越開**。
+  - 相機不被擋的候選姿勢：120/150/50 或 30/60/50（找熊貓、接近時用，夾之前再放下）。
 - **橋（2026-12-04，logs/20261204_172330_task2）**：坡道起點有約 8 cm 近乎垂直的台階（bridge_new.fbx），
   0.12、0.25 m/s 會卡住，0.40 m/s 衝得過（鍵盤 I 0.5 m/s 也可以）。
   上坡時車身**保持水平**（遠端驅動把角速度歸零），是整台車被往上推；前方 LiDAR 一路正常。
