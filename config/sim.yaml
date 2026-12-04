@@ -98,7 +98,7 @@ monitors:
   front_stop_m: 0.10             # 前進：車身前緣（footprint 前）再留多少安全距離就停
   rear_stop_m: 0.10              # 倒車：車身後緣再留多少
   guard_sector_deg: 30           # 防撞扇形半寬
-  turn_rate_radps: 0.4           # 閉迴路轉向的最大角速度
+  turn_rate_radps: 0.6           # 閉迴路轉向的最大角速度（2026-12-04 加速 0.4 → 0.6；實測 0.25～1.0 準確度一樣）
   turn_min_rate_radps: 0.12      # 接近目標時的最小角速度
   turn_tol_deg: 1.5              # 轉到誤差小於幾度算完成（3° 時 face_ramp 少轉 2.7°，爬 1.4 m 會偏 7 cm）
   turn_clear_margin_m: 0.05      # 原地轉：車身掃過的範圍離障礙物至少幾公尺
@@ -109,7 +109,7 @@ monitors:
   line_max_w_radps: 0.3          # 修正用的角速度上限
   line_course_m: 0.1             # 每走多遠用 odom 航向校正一次朝向估計
   line_course_gain: 0.3          # 每次校正拉過去多少（0~1）
-  arc_speed_mps: 0.1             # 原地轉空間不夠時，改用弧線轉向的速度
+  arc_speed_mps: 0.2             # 原地轉空間不夠時，改用弧線轉向的速度（2026-12-04 加速 0.1 → 0.2）
   arc_radius_m: 0.5              # 弧線半徑
   arc_side_stop_m: 0.08          # 弧線轉向：外側車身邊緣再留多少
   turn_stall_window_sec: 1.0     # 轉向時 LiDAR 量到的角度多久沒增加 → 卡住
