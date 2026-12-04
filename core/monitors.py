@@ -57,14 +57,14 @@ class CollisionGuard:
     前方延伸預設用最凸出的夾爪（LiDAR 分不出障礙物高低，保守）；low=True 才用前輪前緣。
     """
 
-    def __init__(self, mon, front_stop_m=None, geo=None, low=False):
+    def __init__(self, mon, front_stop_m=None, geo=None, low=False, rear_stop_m=None):
         # low=True：前方確定是矮牆（例如停進藍色區）→ 車頭用低處前緣（前輪），不用夾爪
         front_ext = back_ext = 0.0
         if geo and "footprint_m" in geo:
             from .perception import front_extent
             front_ext, back_ext = front_extent(geo, low), float(geo["footprint_m"][1])
         self.front = front_ext + float(front_stop_m if front_stop_m is not None else mon["front_stop_m"])
-        self.rear = back_ext + float(mon["rear_stop_m"])
+        self.rear = back_ext + float(rear_stop_m if rear_stop_m is not None else mon["rear_stop_m"])
         self.half = float(mon["guard_sector_deg"])
 
     def check(self, scan, direction):

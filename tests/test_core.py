@@ -240,20 +240,57 @@ class CoreTests(unittest.TestCase):
         # go_home（回起點）屬於之後的子任務：起點貼牆，通用 go_home 不一定進得去，到時改成任務專用路線再測
 
     def test_task1_route(self):
-        # 任務 1 路線（假機器人不模擬夾取與相機）：繞 laser 轉向藍熊貓 → 停在離熊貓 0.42 m → 倒車回藍色區
+        # 任務 1（不寫死）：假相機 = 用擬合好的相機模型把熊貓投影成 YOLO 框（label_panda.project），
+        # 程式只看框 → 原地掃描找熊貓 → 估方位 / 距離接近 → 夾 → 原路返回
+        import label_panda as L
+        cam = [-0.0603, 0.0031, 0.2818, 0.2706, 408.5, 0.0949, -0.0176]
         self.robot = FakeRobot(walls=UNITY_LIKE_WALLS[:4], start=(1.416, 1.648, math.pi))
+        robot = self.robot
+        held = set()
+
+        def fake_find(ctx, save_name=None):
+            # 理想相機：用 tasks.yaml 校正過的公式「反算」框的位置（方位、框底）→ 測程式邏輯；
+            # 相機本身的準確度已用 617 個已知距離的框驗證（方位中位誤差 0.6°、近距離距離誤差 3 cm）
+            t = robot.true_pose()
+            prm = task.params
+            cmds = getattr(robot, "arm_cmds", [])
+            dets = []
+            for name, p in L.PANDAS.items():
+                if p[2] > 0:
+                    continue
+                d = math.hypot(p[0] - t.x, p[1] - t.y)
+                b = math.degrees(wrap_rad(math.atan2(p[1] - t.y, p[0] - t.x) - t.yaw))
+                if cmds and cmds[-1][2] == 0 and cmds[-1][0] <= 60 and d < 0.5:
+                    held.add(name)              # 夾緊又舉起：車前那隻被夾走了
+                if name in held or not (0.15 < d < 3.5):
+                    continue
+                f = float(prm["camera_f_px"])
+                raw = (b - float(prm["bearing_b"])) / float(prm["bearing_k"])
+                if abs(raw) > 37:
+                    continue                    # 出了相機視角
+                u = 320 - f * math.tan(math.radians(raw))
+                ang = math.atan(float(prm["dist_c1"]) / (d - float(prm["dist_c0"])))
+                vb = 240 + f * math.tan(ang - float(prm["camera_pitch_rad"]))
+                if vb > 478:
+                    continue                    # 太近：腳出畫面
+                hpx = 408 * 0.095 / max(d, 0.1)
+                dets.append((u - 0.35 * hpx, vb - hpx, u + 0.35 * hpx, vb, 0.9))
+            return dets
+
         task = Task1Panda(self.robot)
-        task.find_panda = lambda ctx, save_name=None: (300, 300, 340, 400, 0.9) if not (save_name or "").startswith("lifted") else (290, 150, 350, 280, 0.9)
+        task._load_yolo = lambda: None
+        task.find_panda = fake_find
         report = task.run()
         p = self.robot.true_pose()
-        grab = [e for e in task.ctx.journal if e["name"] == "task1.approach"][-1]
-        print(f"\n  任務 1（假場地）：{report['result']}，計分點 {list(report['checkpoints'])}，"
-              f"最後 laser ({p.x:.3f}, {p.y:.3f}) 朝向 {p.yaw_deg:.1f}°，手臂指令 {len(self.robot.arm_cmds)} 個")
+        appr = [e for e in task.ctx.journal if e["name"] == "task1.approach"][-1]
+        print(f"\n  任務 1（假場地、假相機）：{report['result']}，計分點 {list(report['checkpoints'])}，夾到 {sorted(held)}；"
+              f"停在 laser ({p.x:.3f}, {p.y:.3f}) 朝向 {p.yaw_deg:.1f}°（目標約 1.42, 1.67, −90°）")
         self.assertEqual(report["result"], "DONE")
-        self.assertIn("home", report["checkpoints"])
-        self.assertAlmostEqual(p.yaw_deg, -90, delta=5)
-        self.assertAlmostEqual(p.y, 2.0 - 0.40, delta=0.03)          # 倒車到正後方 0.40 m
-        self.assertTrue(1.19 + 0.185 < p.x < 1.79 - 0.185)            # 左右在藍色區內
+        self.assertEqual(sorted(held), ["blue"])                       # 選最近的藍熊貓
+        # 停車：回到起點、轉到朝 −y、倒車到正後方 0.33 m → laser ≈ (1.42, 1.67)，熊貓在車頭前約 0.25 m（y≈1.42，在藍色區）
+        self.assertAlmostEqual(p.x, 1.416, delta=0.04)
+        self.assertAlmostEqual(p.y, 2.0 - 0.33, delta=0.03)
+        self.assertLess(abs(math.degrees(wrap_rad(p.yaw + math.pi / 2))), 4)
         self.assertEqual(self.robot.blocked_steps, 0)
 
     @unittest.skip("已知限制：通用 go_home 改用實測車身後誤差 0.6~0.8 m 且不穩定；做「回起點」子任務時改成專用路線再恢復")

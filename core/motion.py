@@ -168,6 +168,49 @@ def arc_turn(ctx, angle_deg, speed=None, radius_m=None, laser_radius_m=None):
                               measured_deg=math.degrees(measured), arc=True)
 
 
+def spin_about_laser(ctx, angle_deg, rate_radps=None):
+    """繞 laser 原地轉 angle_deg 度（左正），laser 位置不動（車身繞 laser 轉）。
+
+    遠端轉向是繞右側轉軸 P（laser 右方 0.32 m）轉：只送角速度 ω 時，laser 會被帶著前後移動
+    （左轉往後、右轉往前，速度 = −轉軸左右偏移 × ω）。同時送前進速度 v = −pivot_left × ω 剛好抵銷
+    → 左轉時邊轉邊前進、右轉時邊轉邊後退，laser 留在原地。
+    用途：起點貼牆時轉向（繞 laser 轉一整圈車身都不會碰牆）、任務 1 原地掃描找熊貓。
+    閉迴路：LiDAR 掃描比對量轉角；轉角一段時間沒增加 → STUCK。
+    """
+    mon, robot = ctx.mon, ctx.robot
+    pivot_left = float(ctx.geo["turn_pivot_left_m"])
+    rate = float(rate_radps or mon.get("spin_rate_radps", 0.25))
+    target = math.radians(angle_deg)
+    tol = math.radians(float(mon["turn_tol_deg"]))
+    min_rate = float(mon["turn_min_rate_radps"])
+    scan = ctx.scan()
+    tracker = ScanYawTracker(ctx.geo)
+    tracker.reset(scan)
+    stall = TurnStallDetector(mon)
+    measured, last = 0.0, time.monotonic()
+    try:
+        while abs(target - measured) > tol:
+            ctx.check()
+            err = target - measured
+            w = _sign(err) * min(rate, max(min_rate, 1.5 * abs(err)))
+            v = -pivot_left * w
+            robot.drive(v, w)
+            time.sleep(ctx.dt)
+            scan = ctx.scan()
+            now = time.monotonic()
+            measured, _q, valid = tracker.update(scan, guess_rad=w * (now - last), guess_forward_m=0.0)
+            last = now
+            if valid and stall.update(measured):
+                ctx.add_turn(measured)
+                return StepResult.failure(Fail.STUCK, f"繞 laser 轉向卡住（轉了 {math.degrees(measured):.1f}°）",
+                                          measured_deg=math.degrees(measured))
+    finally:
+        robot.stop()
+    ctx.add_turn(measured)
+    return StepResult.success(f"繞 laser 轉 {math.degrees(measured):+.1f}°（目標 {angle_deg:+.1f}°）",
+                              measured_deg=math.degrees(measured))
+
+
 def turn_until(ctx, predicate, step_deg=30, max_deg=360, direction=1):
     """一邊小步轉一邊檢查 predicate(ctx)（回傳 Detection 或 None），找到就成功；轉滿 max_deg → NOT_FOUND。"""
     turned = 0.0
@@ -185,18 +228,20 @@ def turn_until(ctx, predicate, step_deg=30, max_deg=360, direction=1):
 
 
 # ---------------------------------------------------------------- 直行
-def drive_distance(ctx, distance_m, speed=None, front_stop_m=None, speed_at=None, low_obstacle=False):
+def drive_distance(ctx, distance_m, speed=None, front_stop_m=None, speed_at=None, low_obstacle=False,
+                   rear_stop_m=None):
     """直行 distance_m（負 = 倒車）。有 CollisionGuard 和 StuckDetector 監視。
 
     speed_at：可選的函式 speed_at(已走距離) -> 速度，用來在途中換速度而不停車
     （例如上坡：衝過台階用快速，過了之後降速）。沒給就全程用 speed。
     low_obstacle：前方確定是矮牆時 True → 防撞用前輪前緣（0.11 m），否則用夾爪（保守）。
+    rear_stop_m：倒車時車尾再留多少（預設 monitors.rear_stop_m）；倒回「剛剛待過的位置」時可以放小。
     """
     mon, robot = ctx.mon, ctx.robot
     speed = abs(speed or ctx.cfg["recovery"]["go_home"]["speed_mps"])
     direction = 1 if distance_m >= 0 else -1
     goal = abs(distance_m)
-    guard = CollisionGuard(mon, front_stop_m, ctx.geo, low=low_obstacle)
+    guard = CollisionGuard(mon, front_stop_m, ctx.geo, low=low_obstacle, rear_stop_m=rear_stop_m)
     stuck = StuckDetector(mon)
     scan = ctx.scan()
     start_xy = ctx.odom_xy(scan)

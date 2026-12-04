@@ -64,9 +64,13 @@ retry:
     task2.u_approach:
       on_fail:
         collision: [wait_and_retry]
-    task1.detect:
+    task1.scan:
+      max_tries: 2
       on_fail:
-        not_found: [wait_and_retry]   # 熊貓就在正前方；等一下再拍
+        not_found: [wait_and_retry]
+    task1.approach:
+      on_fail:
+        not_found: [wait_and_retry]
     task1.lift:
       max_tries: 1                 # 舉起後沒夾到：重試同一步沒用（要重新夾），先結束
     task1.return_home:
@@ -123,33 +127,42 @@ field_task2_3:
 # ---------------- 各任務參數 ----------------
 tasks:
   task1:
-    # 目標：藍熊貓（離起點最近）。場景檔 Panda_LocalTest 在地圖 (1.45, 0.80)
-    #   → 起點座標（x = 出發車頭方向 −x、y = 左方 −y）= (1.416 − 1.45, 1.648 − 0.80) = (−0.034, 0.848)
-    panda_sf: [-0.034, 0.848]
-    face_heading_deg: 90           # 起點左轉 90°（繞 laser 轉）就朝向熊貓
+    # 不寫死熊貓位置：原地轉一圈找 → 相機估方位 / 距離邊看邊開 → 原路返回（tasks/task1_panda.py）
     model: models/panda_sim.pt     # 自己訓練的熊貓 YOLO（不進 git，label_panda.py + 訓練產生）
     detect_conf: 0.4
-    camera_f_px: 408               # 相機焦距（label_panda.py 擬合）
-    align_tol_deg: 2.0
-    grab_dist_m: 0.36              # 夾取時 laser 離熊貓：0.42 空夾、0.38 夾到但只勾住頭（logs/20261205_001419_task1）→ 0.36 夾深一點
-    approach_speed_mps: 0.1
+    scan_step_deg: 30              # 找熊貓：每轉幾度拍一張（相機水平視角約 ±38°）
+    scan_accept_m: 1.2             # 看到這麼近的熊貓就停止掃描（遠的骰子後面那隻可能撞骰子）
+    spin_rate_radps: 0.25          # 繞 laser 原地轉的角速度（motion.spin_about_laser）
+    # 相機模型（label_panda.py 擬合，再用 617 個已知距離的框校正，2026-12-05）
+    camera_f_px: 408.5
+    camera_pitch_rad: 0.2706
+    bearing_k: 1.2495              # 方位 = k × atan((320 − u)/f) + b（°），中位誤差 0.6°
+    bearing_b: 0.889
+    dist_c0: -0.0519               # 距離 = c0 + c1 / tan(俯角 + atan((框底 v − 240)/f))，0.2～0.5 m 中位誤差 3 cm
+    dist_c1: 0.33568
+    align_tol_deg: 3.0             # 方位偏超過這個就先轉正
+    approach_max_legs: 6
+    final_leg_m: 0.30              # 剩不到這麼多就一次開到夾取距離（太近時熊貓會被夾爪擋住）
+    grab_dist_m: 0.36              # 夾取時 laser 離熊貓：0.42 空夾、0.38 只勾住頭、0.36 夾深一點（Unity 實測）
+    approach_speed_mps: 0.2
     # 手臂姿勢 [axis1, axis2, gripper]（axis1 越小夾爪越高；gripper 越大越開，0 = 夾緊）
     arm_carry_clear: [120, 150, 50]   # 找熊貓、接近時：夾爪收起來不擋相機
-    arm_open: [95, 150, 100]          # 張開，爪子在熊貓頭 / 脖子兩側
     arm_close: [95, 150, 0]           # 夾緊
-    # 夾之前的動作：照 Unity 手動成功的順序（直接在 95 張開就夾會空夾，2026-12-05 logs/20261204_235952_task1）
-    arm_grasp_sequence: [[100, 150, 100], [100, 150, 0], [100, 150, 100], [105, 150, 100], [110, 150, 100], [95, 150, 100]]
-    grasp_nudge_m: 0.01            # 夾之前再往前一點（手動成功那次有）
-    regrasp_tries: 2               # 舉起後沒夾到：放下重夾幾次
-    regrasp_step_m: 0.03           # 每次重夾前往前多少
-    arm_reopen_high: [60, 150, 100]   # 重夾時先在高處張開
-    arm_lift_steps: [[80, 150, 0], [60, 150, 0], [40, 150, 0]]   # 分段舉起
-    held_min_h_px: 70              # 舉起後熊貓在相機裡夠大、而且在畫面上半部 → 有夾到
-    held_max_bottom_px: 330
-    # 回藍色區：倒車，正後方 LiDAR 量後牆（y = 2）。藍色區 y 1.35 ~ 1.94、中心 1.645；
-    #   車頭朝 −y 時俯視外形中心在 laser 後 0.05 → laser y 1.595 → 正後方 0.405（後方防撞 0.36 才擋）
-    home_rear_m: 0.40
-    return_speed_mps: 0.15
+    arm_grasp_sequence: [[95, 150, 100]]   # 快速版：直接在 95 張開（2026-12-05 45.1 秒成功）
+    #   穩定版（重夾時用）：Unity 手動成功的順序，會把熊貓撥到兩爪中間（logs/20261204_235151_arm_console）
+    arm_grasp_sequence_safe: [[100, 150, 100], [100, 150, 0], [100, 150, 100], [105, 150, 100], [110, 150, 100], [95, 150, 100]]
+    grasp_nudge_m: 0.0
+    arm_lift_steps: [[60, 150, 0], [40, 150, 0]]   # 分段舉起
+    held_ground_margin_m: 0.2      # 舉起後還在「夾取距離 + 這個」以內看到熊貓 → 沒夾到
+    regrasp_tries: 2
+    regrasp_step_m: 0.03
+    arm_reopen_high: [60, 150, 100]
+    return_speed_mps: 0.2
+    return_rear_stop_m: 0.03       # 倒回剛剛待過的位置：車尾只留 3 cm（起點正後方只有 0.35～0.44 m）
+    # 停進藍色區：熊貓舉在車頭前約 0.25 m。在起點朝出發方向（−x）熊貓會落在藍色區外（x≈1.17 < 1.19），
+    #   轉到起點座標 90°（朝 −y）再倒車到正後方 0.33 m → laser y≈1.67、熊貓 y≈1.42（藍色區 y 1.35～1.94）
+    final_heading_deg: 90
+    final_rear_m: 0.33
   task2:
     speed_mps: 0.25                # 一般行駛速度（2026-12-04 加速：0.15 → 0.25；Unity 直接設定速度、沒有慣性）
     leave_start_m: 0.6             # 離開起點：先往前直走（起點貼牆，不能原地轉）
