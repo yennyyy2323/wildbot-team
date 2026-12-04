@@ -21,14 +21,40 @@ def _sign(v):
     return 1.0 if v >= 0 else -1.0
 
 
+# ---------------------------------------------------------------- 虛擬障礙物
+def virtual_points(ctx, boxes, step_m=0.04):
+    """地圖座標的矩形 [x0, x1, y0, y1]（LiDAR 看不到的矮障礙物，例如橋尾坡道）→ laser 座標的邊界點。
+    用目前位姿估計（odom 位置 + ctx.heading）換算。"""
+    pose = ctx.pose()
+    if not boxes or pose is None:
+        return None
+    pts = []
+    for x0, x1, y0, y1 in boxes:
+        nx = max(2, int(abs(x1 - x0) / step_m) + 1)
+        ny = max(2, int(abs(y1 - y0) / step_m) + 1)
+        for i in range(nx):
+            x = x0 + (x1 - x0) * i / (nx - 1)
+            pts += [(x, y0), (x, y1)]
+        for j in range(ny):
+            y = y0 + (y1 - y0) * j / (ny - 1)
+            pts += [(x0, y), (x1, y)]
+    c, s = math.cos(pose.yaw), math.sin(pose.yaw)
+    return [((x - pose.x) * c + (y - pose.y) * s, -(x - pose.x) * s + (y - pose.y) * c) for x, y in pts]
+
+
 # ---------------------------------------------------------------- 轉向
-def turn_by(ctx, angle_deg, check_clearance=True):
-    """原地轉 angle_deg 度（左正）。閉迴路：LiDAR 量到的角度到達目標才停。"""
+def turn_by(ctx, angle_deg, check_clearance=True, boxes=None, low=False):
+    """原地轉 angle_deg 度（左正）。閉迴路：LiDAR 量到的角度到達目標才停。
+    boxes：額外要避開的地圖矩形（LiDAR 看不到的矮障礙物），一起放進淨空檢查。
+    low：周圍確定都是矮障礙物（矮牆、橋尾台階）時 True → 車頭用前輪前緣（夾爪會伸到它們上方）。"""
     mon, robot = ctx.mon, ctx.robot
     scan = ctx.scan()
     target = math.radians(angle_deg)
     if check_clearance:
-        ok, nearest, need = turn_clearance(scan, ctx.geo, target, float(mon["turn_clear_margin_m"]))
+        ok, nearest, need = turn_clearance(scan, ctx.geo, target, float(mon["turn_clear_margin_m"]),
+                                           extra_pts=virtual_points(ctx, boxes), low=low)
+        ctx.log.info("原地轉 %+.0f° 淨空檢查：途中最近 %.3f m（需要 %.2f m%s）", angle_deg, nearest, need,
+                     "，車頭用前輪前緣" if low else "")
         if not ok:
             return StepResult.failure(Fail.NO_CLEARANCE,
                                       f"原地轉 {angle_deg:+.0f}° 途中車身離障礙物只剩 {nearest:.2f} m（需要 {need:.2f} m）",
@@ -76,24 +102,31 @@ def turn_by(ctx, angle_deg, check_clearance=True):
                               low_quality_count=low_quality)
 
 
-def turn_to_heading(ctx, heading_rad, allow_arc=True):
+def turn_to_heading(ctx, heading_rad, allow_arc=True, boxes=None, low=False):
     """轉到地圖座標的朝向（用 ctx.heading 估計）。原地轉空間不夠時，改用邊走邊轉的弧線。"""
     angle = math.degrees(wrap_rad(heading_rad - ctx.heading))
-    r = turn_by(ctx, angle)
+    r = turn_by(ctx, angle, boxes=boxes, low=low)
     if r.reason == Fail.NO_CLEARANCE and allow_arc:
         ctx.log.info("原地轉空間不夠（%s）→ 改用弧線轉向", r.detail)
         return arc_turn(ctx, angle)
     return r
 
 
-def arc_turn(ctx, angle_deg, speed=None, radius_m=None):
+def arc_turn(ctx, angle_deg, speed=None, radius_m=None, laser_radius_m=None):
     """邊前進邊轉（弧線）angle_deg 度：靠牆時原地轉會掃到牆，改用這個。
 
     閉迴路：一樣用 LiDAR 掃描比對量轉角；前方 / 轉向外側太近就停（COLLISION）。
+    radius_m：指令半徑（角速度 = 速度 / radius_m）。
+    laser_radius_m：改成指定「laser 走的圓弧半徑」。遠端轉向繞右側的轉軸轉，轉的時候 laser 會往後退
+      （左轉退 0.32·ω），所以 laser 實際半徑 = 指令半徑 + 轉軸左右偏移 × 轉向方向：
+      左轉：laser 半徑 = 指令半徑 − 0.32；右轉：laser 半徑 = 指令半徑 + 0.32（轉軸在右 0.32 m 時）。
     """
     mon, robot = ctx.mon, ctx.robot
     speed = float(speed or mon.get("arc_speed_mps", 0.1))
     radius = float(radius_m or mon.get("arc_radius_m", 0.5))
+    if laser_radius_m is not None:
+        pivot_left = float(ctx.geo["turn_pivot_left_m"])
+        radius = float(laser_radius_m) - _sign(angle_deg) * pivot_left
     target = math.radians(angle_deg)
     w_abs = speed / radius
     guard = CollisionGuard(mon, geo=ctx.geo)

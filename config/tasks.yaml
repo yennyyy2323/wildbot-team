@@ -47,6 +47,14 @@ retry:
       on_fail:
         stuck: [wait_and_retry]
         collision: [wait_and_retry]
+    task2.u_turn_east:
+      max_tries: 2
+      no_retry: [arm_rejected, disconnected, aborted, error, no_clearance]   # 空間不夠：倒車會撞橋尾，不重試
+      on_fail:
+        stuck: [wait_and_retry]
+    task2.u_approach:
+      on_fail:
+        collision: [wait_and_retry]
     task2.climb:
       max_tries: 3                 # 對應 tasks.task2.climb_speeds_mps 的三個速度
       timeout_sec: 40
@@ -155,3 +163,28 @@ tasks:
     door_wall_x: -2.143
     door_wall_max_angle_deg: 10    # 門牆要跟車頭大致平行，超過就不是門牆
     door_wall_max_offset_m: 0.3    # 門牆算出的 laser x 離橋中線超過這個就不採用
+    # ---- 迴轉（u_approach → u_turn_east → u_east → u_arc）----
+    # 南邊空地：橋尾 y −1.01 到下牆 y −2，約 1 m 深。轉軸在 laser 右 0.32 m、前 0.03 m，
+    #   原地轉時車身角落離轉軸最遠約 0.6 m，180° 迴轉放不下 → 原地左轉 90° + 往 +x 開 + 弧線左轉 90°。
+    # 原地左轉 90°（朝 −y → +x）：laser 會移動 (−0.35, +0.29)。
+    # 2026-12-04 第一次 Unity：停在正前方 0.269 m，用夾爪（0.22）算，夾爪離下牆只剩 0.049 → 淨空檢查拒絕
+    #   （logs/20261204_183648_task2）。下牆和橋尾台階都是矮的，夾爪會伸到上方 → 這一步車頭改用前輪前緣 0.11。
+    # 停車點 vs 餘裕（前輪 0.11、車尾用俯視 0.305 保守算；橋尾以 y −1.01 整條線算）：
+    #   laser y   正前方   離下牆   離橋尾
+    #   −1.695    0.305    0.195    0.095
+    #   −1.745    0.255    0.145    0.145   ← 兩邊一樣，選這個
+    #   −1.795    0.205    0.095    0.195
+    #   → 多走或少走 5 cm 都還有 9 cm 以上（淨空檢查要 5 cm）。轉完 laser ≈ (0.16, −1.455)
+    u_turn_front_m: 0.255          # 迴轉點：正前方（下牆）距離，用 LiDAR 閉迴路停到這裡
+    u_turn_front_tol_m: 0.03       # 細修後還差超過這個 → 失敗
+    u_turn_speed_mps: 0.15
+    u_turn_front_stop_m: 0.06      # 前方是矮牆：前輪前緣（0.11）再留 0.06 → 正前方 < 0.17 m 才擋
+    u_turn_east_deg: 180           # 起點座標系：出發朝 −x，地圖 +x = 180°
+    # 弧線左轉 90°（+x → +y）：laser 走半徑 R 的圓，結束時往前 R、往左 R。
+    #   R = 0.30、起點 x 1.19、y −1.455：車身掃過 x 最大 1.71（下牆 1.85）、y 最小 −1.72 → 結束 laser (1.49, −1.155)
+    u_arc_laser_radius_m: 0.30
+    u_arc_speed_mps: 0.10
+    # 通道（下牆旁）：中線 = 藍色區中心 x 1.49（地圖）→ 起點座標 x = 1.416 − 1.49 = −0.074
+    #   方向 +y（地圖）= 起點座標 −90°。右側（下牆）距離應約 1.85 − 1.49 = 0.36 m（跟出發時右側距離一樣）
+    lane_x_sf: -0.074
+    lane_heading_deg: -90

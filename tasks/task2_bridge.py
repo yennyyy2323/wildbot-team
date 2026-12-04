@@ -2,8 +2,9 @@
 
 目前完成：
     leave_start → go_to_ramp → face_ramp → climb（計分點 on_bridge）
-    → cross_descend（計分點 off_bridge）→ DONE
-之後再加：u_turn → lane → park（回藍色起點區）。
+    → cross_descend（計分點 off_bridge）
+    → u_approach → u_turn_east → u_east → u_arc（迴轉，結束時朝 +y、在通道中線上）→ DONE
+之後再加：lane → park（回藍色起點區）。
 
 參數在 config/tasks.yaml 的 tasks.task2（⚠ 橋的入口 / 方向待俯視截圖確認）。
 座標用「起點座標系」：x = 出發時車頭方向，y = 出發時的左方（m），由 ctx.start_frame_to_map() 換算。
@@ -30,7 +31,11 @@ class Task2Bridge(TaskStateMachine):
             State("go_to_ramp", self.go_to_ramp, next="face_ramp"),
             State("face_ramp", self.face_ramp, next="climb"),
             State("climb", self.climb, next="cross_descend", checkpoint="on_bridge"),
-            State("cross_descend", self.cross_descend, next=DONE, checkpoint="off_bridge"),
+            State("cross_descend", self.cross_descend, next="u_approach", checkpoint="off_bridge"),
+            State("u_approach", self.u_approach, next="u_turn_east"),
+            State("u_turn_east", self.u_turn_east, next="u_east"),
+            State("u_east", self.u_east, next="u_arc"),
+            State("u_arc", self.u_arc, next=DONE),
         ]
 
     # ---------- 共用 ----------
@@ -278,3 +283,101 @@ class Task2Bridge(TaskStateMachine):
         if not math.isfinite(front) or abs(front - expected) > 0.15:
             ctx.log.warning("正前方距離跟預期差很多：odom 位置可能有誤差（先不中止）")
         return StepResult.success(detail, **data)
+
+    # ---------- 迴轉（下橋後 → 通道起點）----------
+    # 南邊空地只有約 1 m 深（橋尾 y −1.01 到下牆 y −2），轉軸在右邊 0.32 m，原地轉 180° 會掃到牆或橋尾。
+    # 所以分兩次：原地左轉 90°（朝 +x）→ 往 +x 開 → 弧線左轉 90°（朝 +y），弧線結束剛好在通道中線上。
+    # 幾何推算見 config/tasks.yaml 的 u_turn 說明。
+    def heading_sf(self, ctx, deg):
+        """「起點座標系」的角度（0 = 出發時車頭方向，左正）→ 地圖朝向。"""
+        return ctx.home_heading + math.radians(float(deg))
+
+    def bridge_box(self):
+        """橋（含兩端坡道）的俯視範圍：LiDAR 看不到橋尾的矮坡道，轉向淨空要另外加進去。"""
+        return [list(self.cfg["field_task2_3"]["bridge"])]
+
+    def front_median(self, ctx, n=3, half_deg=3):
+        """正前方距離（連取 n 次取中位數，避免單次雜訊）。"""
+        vals = sorted(ctx.scan().front_distance(half_deg) for _ in range(n))
+        return vals[n // 2]
+
+    def u_approach(self, ctx, attempt):
+        """沿橋中線往前開，用「正前方 LiDAR（下牆）」閉迴路停在 u_turn_front_m。
+
+        1. 用目前正前方距離換算要再走多少，drive_line 沿中線開過去（同時修左右偏差）
+        2. 再用正前方距離細修（drive_distance 前進 / 倒車），直到誤差 ≤ 1 cm（最多 3 次）
+        前方是矮牆（夾爪會伸到牆上方）→ 防撞用前輪前緣（low_obstacle）。
+        """
+        p = self.params
+        target = float(p["u_turn_front_m"])
+        tol = float(p["u_turn_front_tol_m"])
+        stop = float(p["u_turn_front_stop_m"])
+        ex, ey = self.ramp_entry_map(ctx)
+        front = self.front_median(ctx)
+        along, _ = self.ramp_errors(ctx, ctx.pose())
+        goal = along + min(front - target, 0.8)
+        ctx.log.info("迴轉點：正前方 %.3f m，目標 %.3f m → 沿線 %.2f → %.2f m", front, target, along, goal)
+        if goal - along > 0.02:
+            r = motion.drive_line(ctx, ex, ey, self.ramp_heading(ctx), goal, float(p["u_turn_speed_mps"]),
+                                  low_obstacle=True, front_stop_m=stop)
+            if not r.ok:
+                return r
+        for i in range(3):
+            front = self.front_median(ctx)
+            err = front - target
+            if abs(err) <= 0.01:
+                break
+            ctx.log.info("  細修：正前方 %.3f m（差 %+.3f）→ %s %.3f m", front, err, "前進" if err > 0 else "倒車", abs(err))
+            motion.drive_distance(ctx, err, 0.05, low_obstacle=True, front_stop_m=stop)
+        front = self.front_median(ctx)
+        err = front - target
+        ctx.log.info("迴轉點：正前方（下牆）%.3f m（目標 %.3f，差 %+.3f）", front, target, err)
+        if abs(err) > tol:
+            return StepResult.failure(Fail.ERROR, f"迴轉點正前方 {front:.3f} m，跟目標差 {err:+.3f} m（容許 ±{tol:.2f}）",
+                                      front_m=front)
+        return StepResult.success(f"停在迴轉點（正前方 {front:.3f} m）", front_m=front)
+
+    def u_turn_east(self, ctx, attempt):
+        """原地左轉到 +x（起點座標 u_turn_east_deg）。不允許弧線（弧線會往前衝向下牆）。
+        淨空檢查：加上橋的範圍（LiDAR 看不到橋尾坡道）；周圍只有下牆和橋尾，都是矮的
+        → 車頭用前輪前緣（low=True），夾爪會伸到它們上方。"""
+        target = self.heading_sf(ctx, self.params["u_turn_east_deg"])
+        r = motion.turn_to_heading(ctx, target, allow_arc=False, boxes=self.bridge_box(), low=True)
+        if r.ok:
+            pose = ctx.pose()
+            ctx.memory["u_east_line"] = (pose.x, pose.y)      # 往 +x 開的直線起點（重試時不變）
+            ctx.log.info("轉向 +x 後 laser (%.3f, %.3f)", pose.x, pose.y)
+        return r
+
+    def lane_point(self, ctx):
+        """通道中線上的一點（地圖座標）：起點座標 x = lane_x_sf 的那條線。"""
+        return ctx.start_frame_to_map(float(self.params["lane_x_sf"]), 0.0)
+
+    def u_east(self, ctx, attempt):
+        """往 +x 開到弧線起點：弧線（laser 半徑 R）結束時 laser 會往前 R、往左 R，
+        所以要停在「通道中線 − R」的位置。"""
+        h = self.heading_sf(ctx, self.params["u_turn_east_deg"])
+        x0, y0 = ctx.memory.get("u_east_line") or (ctx.pose().x, ctx.pose().y)
+        lx, ly = self.lane_point(ctx)
+        R = float(self.params["u_arc_laser_radius_m"])
+        to_along = (lx - x0) * math.cos(h) + (ly - y0) * math.sin(h) - R
+        ctx.log.info("往 +x 開到弧線起點：沿線 %.2f m（通道中線 − 弧線半徑 %.2f）", to_along, R)
+        if to_along <= 0.02:
+            return StepResult.success("已在弧線起點")
+        return motion.drive_line(ctx, x0, y0, h, to_along, float(self.params["u_turn_speed_mps"]))
+
+    def u_arc(self, ctx, attempt):
+        """弧線左轉到通道方向（+y）。結束時記錄離通道中線多遠。"""
+        lane_h = self.heading_sf(ctx, self.params["lane_heading_deg"])
+        angle = math.degrees(math.atan2(math.sin(lane_h - ctx.heading), math.cos(lane_h - ctx.heading)))
+        r = motion.arc_turn(ctx, angle, speed=float(self.params["u_arc_speed_mps"]),
+                            laser_radius_m=float(self.params["u_arc_laser_radius_m"]))
+        if not r.ok:
+            return r
+        lx, ly = self.lane_point(ctx)
+        _along, lateral = motion.line_errors(ctx.pose(), lx, ly, lane_h)
+        scan = ctx.scan()
+        right = scan.sector_min(-95, -85)
+        ctx.log.info("迴轉完成：離通道中線 %+.3f m（左正）；右側（下牆）%.3f m", lateral, right)
+        r.data.update(lane_lateral_m=lateral, right_wall_m=right)
+        return r

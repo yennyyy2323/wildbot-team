@@ -44,15 +44,18 @@ def _outside_distance(pts, rect):
     return np.hypot(dx, dy)
 
 
-def turn_clearance(scan, geo, angle_rad, margin_m=0.0, step_deg=5.0, low=False):
+def turn_clearance(scan, geo, angle_rad, margin_m=0.0, step_deg=5.0, low=False, extra_pts=None):
     """原地轉 angle_rad 之前檢查：車身矩形繞「轉軸」轉過整個角度，途中會不會碰到 LiDAR 點。
 
     轉軸相對 laser：geometry.turn_pivot_forward_m / turn_pivot_left_m（sim 實測右方 0.29 m）。
     做法：車身繞 P 轉 θ ⇔ 障礙物點反向繞 P 轉 -θ，再看有沒有落進原本的矩形。
     low：車頭用低處前緣（只在確定周圍都是矮牆時用）。
+    extra_pts：額外的障礙物點（laser 座標，N×2），例如 LiDAR 看不到的矮障礙物（橋尾坡道）。
     回傳 (可以轉, 途中最近距離 m, 安全距離 m)。
     """
     pts = scan_points(scan)
+    if extra_pts is not None and len(extra_pts):
+        pts = np.vstack([pts, np.asarray(extra_pts, dtype=float).reshape(-1, 2)])
     if len(pts) == 0:
         return True, math.inf, margin_m
     rect = footprint(geo, low)

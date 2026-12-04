@@ -37,7 +37,7 @@ class FakeRobot:
     WHEEL_POINTS = (0.11, -0.18)
 
     def __init__(self, walls=None, start=(1.0, 1.0, math.pi), rate_scale=1.0, speed_scale=1.0, steps=None,
-                 high_zones=None, tall_walls=None):
+                 high_zones=None, tall_walls=None, forbidden_boxes=None):
         # 牆：線段 [(x1, y1, x2, y2), ...]（地圖座標）；預設 4 m × 4 m 房間
         self.walls = np.array(walls or [(-2, -2, 2, -2), (2, -2, 2, 2), (2, 2, -2, 2), (-2, 2, -2, -2)], float)
         self.cfg = load_config("sim")
@@ -74,6 +74,10 @@ class FakeRobot:
         # 升高區：[(xmin, xmax, ymin, ymax), ...]；tall_walls：walls 裡哪幾面牆比較高（索引）
         self.high_zones = [tuple(float(v) for v in z) for z in (high_zones or [])]
         self.tall_walls = list(tall_walls or [])
+        # 禁止區（LiDAR 看不到、但車身不能碰的矮障礙物，例如橋尾坡道）：[(x0, x1, y0, y1), ...]
+        # 不擋車，只計數：laser 離禁止區 > 0.35 m（車子不是正在上下橋）時，車身任何一點進到禁止區 → forbidden_hits += 1
+        self.forbidden_boxes = [tuple(float(v) for v in b) for b in (forbidden_boxes or [])]
+        self.forbidden_hits = 0
         self.max_speed_on_step = 0.0
         self.cmd = (0.0, 0.0)
         self.cmd_time = 0.0
@@ -125,6 +129,20 @@ class FakeRobot:
                     self.max_speed_on_step = max(self.max_speed_on_step, v)
         return False
 
+    def check_forbidden(self):
+        if not self.forbidden_boxes:
+            return
+        laser, yaw = self.laser_pose()
+        pts = self.perimeter @ _rot(yaw).T + laser
+        for x0, x1, y0, y1 in self.forbidden_boxes:
+            dx = max(x0 - laser[0], 0, laser[0] - x1)
+            dy = max(y0 - laser[1], 0, laser[1] - y1)
+            if math.hypot(dx, dy) <= 0.35:
+                continue
+            inside = (pts[:, 0] > x0) & (pts[:, 0] < x1) & (pts[:, 1] > y0) & (pts[:, 1] < y1)
+            if inside.any():
+                self.forbidden_hits += 1
+
     # ---------- 物理 ----------
     def _physics(self):
         dt = 0.02
@@ -149,6 +167,7 @@ class FakeRobot:
                         self.odom_pivot = self.odom_pivot + step   # odom 位置：實際位移
                     else:
                         self.blocked_steps += 1
+                self.check_forbidden()
             time.sleep(dt)
 
     # ---------- Robot 介面 ----------

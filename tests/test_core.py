@@ -82,6 +82,32 @@ class CoreTests(unittest.TestCase):
         self.assertAlmostEqual(p.y, -1.2, delta=0.03)
         self.assertEqual(self.robot.blocked_steps, 0)
 
+    def test_virtual_obstacle_blocks_turn(self):
+        # 下橋後的南邊空地：橋尾坡道 LiDAR 看不到，只能用虛擬障礙物（橋的俯視範圍）擋住會掃到它的轉向
+        bridge = [[0.11, 0.91, -1.01, 0.98]]
+        self.robot = FakeRobot(walls=UNITY_LIKE_WALLS[:4], start=(0.51, -1.58, -math.pi / 2),
+                               forbidden_boxes=[tuple(bridge[0])])
+        ctx = make_ctx(self.robot)
+        near = motion.turn_by(ctx, 90, boxes=bridge, low=True)
+        print(f"\n  laser y=-1.58 原地左轉 90°（有虛擬橋）：{near.short()}")
+        self.assertEqual(near.reason, Fail.NO_CLEARANCE)       # 車尾會掃到橋尾
+
+    def test_u_turn_margin(self):
+        # 迴轉點設計 y=-1.745（正前方 0.255）；多走 / 少走 5 cm 都要能轉、而且不碰橋尾和下牆
+        bridge = [[0.11, 0.91, -1.01, 0.98]]
+        for ly in (-1.695, -1.745, -1.795):
+            robot = FakeRobot(walls=UNITY_LIKE_WALLS[:4], start=(0.51, ly, -math.pi / 2),
+                              forbidden_boxes=[tuple(bridge[0])])
+            self.robot = robot
+            ctx = make_ctx(robot)
+            r = motion.turn_by(ctx, 90, boxes=bridge, low=True)
+            print(f"\n  laser y={ly} 原地左轉 90°：{r.short()}；碰牆 {robot.blocked_steps} 步、進到橋 {robot.forbidden_hits} 步")
+            self.assertTrue(r.ok, r.short())
+            self.assertEqual(robot.blocked_steps, 0)
+            self.assertEqual(robot.forbidden_hits, 0)
+            if ly != -1.795:
+                robot.close()
+
     def test_drive_stops_before_wall(self):
         self.robot = FakeRobot(walls=UNITY_LIKE_WALLS, start=(0.6, 0.0, 0.0))
         ctx = make_ctx(self.robot)
@@ -147,7 +173,10 @@ class CoreTests(unittest.TestCase):
         lip = [(0.11, 0.98, 0.91, 0.98, 0.45)]
         # 升高區：laser 在 y 0.55 ~ -0.55 的橋上時高過矮牆，只看得到 x=-2.15 那面高牆（walls[3]）
         high = [(0.11, 0.91, -0.55, 0.55)]
-        self.robot = FakeRobot(walls=walls, start=(1.416, 1.648, math.pi), steps=lip, high_zones=high, tall_walls=[3])
+        # 橋（含兩端坡道）的俯視範圍：LiDAR 看不到的矮障礙物，迴轉時車身不能碰（只計數）
+        bridge = [(0.11, 0.91, -1.01, 0.98)]
+        self.robot = FakeRobot(walls=walls, start=(1.416, 1.648, math.pi), steps=lip, high_zones=high, tall_walls=[3],
+                               forbidden_boxes=bridge)
         robot = self.robot
 
         class BiasedTask(Task2Bridge):
@@ -184,10 +213,17 @@ class CoreTests(unittest.TestCase):
         self.assertAlmostEqual(climbs[-1]["data"]["progress_m"], 1.45, delta=0.05)
         print(f"  上平台時左右偏 {climbs[-1]['data']['lateral_m']:+.3f} m（朝向偷偏 3°，climb 用 drive_line 修正）")
         self.assertLess(abs(climbs[-1]["data"]["lateral_m"]), 0.04)
-        # 下橋後：drive_line 要把左右偏差修回中線；進度 2.89 → laser y = 1.47 - 2.89 = -1.42
-        print(f"  下橋後 laser ({p.x:.3f}, {p.y:.3f})，預期 (0.51, -1.42)")
-        self.assertAlmostEqual(p.x, 0.51, delta=0.03)        # 左右（橋中線）誤差要小，不然會掉下橋
-        self.assertAlmostEqual(p.y, -1.42, delta=0.05)
+        # 下橋後：drive_line 要把左右偏差修回中線
+        descend = [e for e in task.ctx.journal if e["kind"] == "step" and e["name"] == "task2.cross_descend"][-1]
+        print(f"  下橋後左右偏 {descend['data']['lateral_m']:+.3f} m")
+        self.assertLess(abs(descend["data"]["lateral_m"]), 0.03)   # 左右（橋中線）誤差要小，不然會掉下橋
+        # 迴轉後：弧線結束在通道中線 x≈1.49、y≈-1.13，朝 +y（90°）
+        print(f"  迴轉後 laser ({p.x:.3f}, {p.y:.3f})，朝向 {p.yaw_deg:.1f}°，預期 (1.49, -1.13) 朝 90°；"
+              f"車身進到橋的範圍 {self.robot.forbidden_hits} 步")
+        self.assertAlmostEqual(p.x, 1.49, delta=0.05)
+        self.assertAlmostEqual(p.y, -1.155, delta=0.08)
+        self.assertAlmostEqual(p.yaw_deg, 90, delta=4)
+        self.assertEqual(self.robot.forbidden_hits, 0)
         self.assertEqual(self.robot.blocked_steps, 0)
         # go_home（回起點）屬於之後的子任務：起點貼牆，通用 go_home 不一定進得去，到時改成任務專用路線再測
 
