@@ -3,8 +3,8 @@
 目前完成：
     leave_start → go_to_ramp → face_ramp → climb（計分點 on_bridge）
     → cross_descend（計分點 off_bridge）
-    → u_approach → u_turn_east → u_east → u_arc（迴轉，結束時朝 +y、在通道中線上）→ DONE
-之後再加：lane → park（回藍色起點區）。
+    → u_approach → u_turn_east → u_east → u_arc（迴轉，結束時朝 +y、在通道中線上）
+    → lane（沿下牆通道開到藍色區前）→ park（停進藍色區，計分點 home）→ DONE
 
 參數在 config/tasks.yaml 的 tasks.task2（⚠ 橋的入口 / 方向待俯視截圖確認）。
 座標用「起點座標系」：x = 出發時車頭方向，y = 出發時的左方（m），由 ctx.start_frame_to_map() 換算。
@@ -18,6 +18,7 @@ import math
 
 from core import motion
 from core.perception import wall_distance
+from robot import wrap_rad
 from core.result import Fail, StepResult
 from core.task_base import DONE, State, TaskStateMachine
 
@@ -35,7 +36,9 @@ class Task2Bridge(TaskStateMachine):
             State("u_approach", self.u_approach, next="u_turn_east"),
             State("u_turn_east", self.u_turn_east, next="u_east"),
             State("u_east", self.u_east, next="u_arc"),
-            State("u_arc", self.u_arc, next=DONE),
+            State("u_arc", self.u_arc, next="lane"),
+            State("lane", self.lane, next="park"),
+            State("park", self.park, next=DONE, checkpoint="home"),
         ]
 
     # ---------- 共用 ----------
@@ -301,28 +304,25 @@ class Task2Bridge(TaskStateMachine):
         vals = sorted(ctx.scan().front_distance(half_deg) for _ in range(n))
         return vals[n // 2]
 
-    def u_approach(self, ctx, attempt):
-        """沿橋中線往前開，用「正前方 LiDAR（下牆）」閉迴路停在 u_turn_front_m。
+    def stop_at_front(self, ctx, line, target, tol, speed, stop, name, lateral_source=None):
+        """沿直線 line = (x0, y0, heading) 往前開，用「正前方 LiDAR」閉迴路停在離前方牆 target。
 
-        1. 用目前正前方距離換算要再走多少，drive_line 沿中線開過去（同時修左右偏差）
+        1. 用目前正前方距離換算還要走多少，drive_line 開過去（同時修左右偏差）
         2. 再用正前方距離細修（drive_distance 前進 / 倒車），直到誤差 ≤ 1 cm（最多 3 次）
-        前方是矮牆（夾爪會伸到牆上方）→ 防撞用前輪前緣（low_obstacle）。
+        3. 還差超過 tol → 失敗（ERROR）
+        前方是矮牆（夾爪會伸到牆上方）→ 防撞用前輪前緣（low_obstacle），stop = 前輪前緣再留多少。
         """
-        p = self.params
-        target = float(p["u_turn_front_m"])
-        tol = float(p["u_turn_front_tol_m"])
-        stop = float(p["u_turn_front_stop_m"])
-        ex, ey = self.ramp_entry_map(ctx)
+        x0, y0, h = line
         front = self.front_median(ctx)
-        along, _ = self.ramp_errors(ctx, ctx.pose())
-        goal = along + min(front - target, 0.8)
-        ctx.log.info("迴轉點：正前方 %.3f m，目標 %.3f m → 沿線 %.2f → %.2f m", front, target, along, goal)
+        along, _ = motion.line_errors(ctx.pose(), x0, y0, h)
+        goal = along + min(front - target, 3.5)
+        ctx.log.info("%s：正前方 %.3f m，目標 %.3f m → 沿線 %.2f → %.2f m", name, front, target, along, goal)
         if goal - along > 0.02:
-            r = motion.drive_line(ctx, ex, ey, self.ramp_heading(ctx), goal, float(p["u_turn_speed_mps"]),
-                                  low_obstacle=True, front_stop_m=stop)
+            r = motion.drive_line(ctx, x0, y0, h, goal, speed, low_obstacle=True, front_stop_m=stop,
+                                  lateral_source=lateral_source)
             if not r.ok:
                 return r
-        for i in range(3):
+        for _ in range(3):
             front = self.front_median(ctx)
             err = front - target
             if abs(err) <= 0.01:
@@ -331,11 +331,19 @@ class Task2Bridge(TaskStateMachine):
             motion.drive_distance(ctx, err, 0.05, low_obstacle=True, front_stop_m=stop)
         front = self.front_median(ctx)
         err = front - target
-        ctx.log.info("迴轉點：正前方（下牆）%.3f m（目標 %.3f，差 %+.3f）", front, target, err)
+        ctx.log.info("%s：正前方 %.3f m（目標 %.3f，差 %+.3f）", name, front, target, err)
         if abs(err) > tol:
-            return StepResult.failure(Fail.ERROR, f"迴轉點正前方 {front:.3f} m，跟目標差 {err:+.3f} m（容許 ±{tol:.2f}）",
+            return StepResult.failure(Fail.ERROR, f"{name}正前方 {front:.3f} m，跟目標差 {err:+.3f} m（容許 ±{tol:.2f}）",
                                       front_m=front)
-        return StepResult.success(f"停在迴轉點（正前方 {front:.3f} m）", front_m=front)
+        return StepResult.success(f"{name}：正前方 {front:.3f} m", front_m=front, front_err_m=err)
+
+    def u_approach(self, ctx, attempt):
+        """沿橋中線往前開，用正前方 LiDAR（下牆）閉迴路停在 u_turn_front_m。"""
+        p = self.params
+        ex, ey = self.ramp_entry_map(ctx)
+        return self.stop_at_front(ctx, (ex, ey, self.ramp_heading(ctx)), float(p["u_turn_front_m"]),
+                                  float(p["u_turn_front_tol_m"]), float(p["u_turn_speed_mps"]),
+                                  float(p["u_turn_front_stop_m"]), "迴轉點")
 
     def u_turn_east(self, ctx, attempt):
         """原地左轉到 +x（起點座標 u_turn_east_deg）。不允許弧線（弧線會往前衝向下牆）。
@@ -381,3 +389,96 @@ class Task2Bridge(TaskStateMachine):
         ctx.log.info("迴轉完成：離通道中線 %+.3f m（左正）；右側（下牆）%.3f m", lateral, right)
         r.data.update(lane_lateral_m=lateral, right_wall_m=right)
         return r
+
+    # ---------- 沿通道回藍色區（lane → park）----------
+    # 迴轉後 odom 位置會偏幾公分（遠端轉向是瞬移旋轉，odom 速度積分沒算到；2026-12-04 弧線後差 3.3 cm），
+    # 所以通道裡左右偏差改用「右側下牆的垂直距離」量（牆是絕對參考），odom 只當備用。
+    def right_wall(self, scan):
+        """右側（−90°）牆線：回傳 (垂直距離, 牆在 laser 座標的方向角) 或 (None, None)。
+        合理範圍：直線度 ≥ 0.95、≥ 5 點、牆跟車頭大致平行、距離在 lane_right_wall_m ± lane_wall_max_dev_m 內。"""
+        p = self.params
+        dist, ang, lin, n = wall_distance(scan, -90.0, 25.0, 1.2)
+        if dist is None or lin < 0.95 or n < 5 or abs(math.degrees(ang)) > 15:
+            return None, None
+        if abs(dist - float(p["lane_right_wall_m"])) > float(p["lane_wall_max_dev_m"]):
+            return None, None
+        return dist, ang
+
+    def lane_lateral_from_wall(self, scan):
+        """左右偏差（左正）= 右牆距離 − 目標距離（離右牆越遠 = 越偏左）。"""
+        dist, _ = self.right_wall(scan)
+        return None if dist is None else dist - float(self.params["lane_right_wall_m"])
+
+    def lane_line(self, ctx):
+        lx, ly = self.lane_point(ctx)
+        return lx, ly, self.heading_sf(ctx, self.params["lane_heading_deg"])
+
+    def correct_heading_from_right_wall(self, ctx, lane_h):
+        """用右牆的方向修正朝向估計（右牆跟通道平行）。
+        牆在 laser 座標的方向角 ang = 牆的地圖方向 − 車頭朝向（mod 180°）→ 朝向 = 通道方向 − ang。"""
+        _dist, ang = self.right_wall(ctx.scan())
+        if ang is None:
+            ctx.log.info("右牆看不清楚，不修正朝向")
+            return
+        diff = wrap_rad((lane_h - ang) - ctx.heading)
+        diff = (diff + math.pi / 2) % math.pi - math.pi / 2
+        if abs(math.degrees(diff)) > 10:
+            ctx.log.warning("右牆算出的朝向跟估計差 %+.1f°，太大，不採用", math.degrees(diff))
+            return
+        ctx.log.info("用右牆修正朝向：%+.1f°", math.degrees(diff))
+        ctx.heading = wrap_rad(ctx.heading + diff)
+
+    def lane(self, ctx, attempt):
+        """沿下牆通道往 +y 開，停在正前方（右牆 y=2）park_slow_front_m 的地方。左右偏差用右牆量。"""
+        p = self.params
+        line = self.lane_line(ctx)
+        if attempt == 1:
+            self.correct_heading_from_right_wall(ctx, line[2])
+        lat = self.lane_lateral_from_wall(ctx.scan())
+        ctx.log.info("通道起點：右牆量到左右偏 %s", f"{lat:+.3f} m" if lat is not None else "（看不到右牆）")
+        return self.stop_at_front(ctx, line, float(p["park_slow_front_m"]), 0.05, float(p["lane_speed_mps"]),
+                                  float(p["park_front_stop_m"]), "通道終點", lateral_source=self.lane_lateral_from_wall)
+
+    def park(self, ctx, attempt):
+        """慢慢開進藍色區：正前方 LiDAR 閉迴路停在 park_front_m（前方是矮牆，用前輪前緣）。
+        停好後檢查前後、左右、朝向；debug 真實位置算車身離藍色區四邊多遠（只記 log，給報告用）。"""
+        p = self.params
+        line = self.lane_line(ctx)
+        r = self.stop_at_front(ctx, line, float(p["park_front_m"]), float(p["park_front_tol_m"]),
+                               float(p["park_speed_mps"]), float(p["park_front_stop_m"]), "停車",
+                               lateral_source=self.lane_lateral_from_wall)
+        if not r.ok:
+            return r
+        ctx.sleep(0.3)
+        scan = ctx.scan()
+        dist, ang = self.right_wall(scan)
+        lateral = None if dist is None else dist - float(p["lane_right_wall_m"])
+        tilt = None if ang is None else math.degrees(ang)
+        front = self.front_median(ctx)
+        ctx.log.info("停車結果：正前方 %.3f m（目標 %.3f）；右牆 %s（目標 %.3f）；車頭跟牆歪 %s",
+                     front, float(p["park_front_m"]), f"{dist:.3f} m" if dist is not None else "?",
+                     float(p["lane_right_wall_m"]), f"{tilt:+.1f}°" if tilt is not None else "?")
+        self.log_zone_margins(ctx, scan)
+        data = {"front_m": front, "lateral_m": lateral, "tilt_deg": tilt}
+        tol = float(p["park_lateral_tol_m"])
+        if lateral is not None and abs(lateral) > tol:
+            return StepResult.failure(Fail.ERROR, f"停車左右偏 {lateral:+.3f} m（容許 ±{tol:.2f}）", **data)
+        return StepResult.success(f"停進藍色區：正前方 {front:.3f} m、左右偏 "
+                                  f"{lateral:+.3f} m" if lateral is not None else "停進藍色區（右牆看不到）", **data)
+
+    def log_zone_margins(self, ctx, scan):
+        """（只供 debug / 報告）用 debug 真實位置算車身俯視外形離藍色區四邊多遠。不拿來控制。"""
+        truth = getattr(scan, "debug_true_pose", None)
+        zone = self.cfg.get("field_task2_3", {}).get("blue_zone")
+        outline = ctx.geo.get("visual_outline_m")
+        if truth is None or not zone or not outline:
+            return
+        f, b, l, r = (float(v) for v in outline)
+        c, s_ = math.cos(truth.yaw), math.sin(truth.yaw)
+        pts = [(truth.x + dx * c - dy * s_, truth.y + dx * s_ + dy * c) for dx in (f, -b) for dy in (l, -r)]
+        xs, ys = [q[0] for q in pts], [q[1] for q in pts]
+        x0, x1, y0, y1 = (float(v) for v in zone)
+        m = {"x0": min(xs) - x0, "x1": x1 - max(xs), "y0": min(ys) - y0, "y1": y1 - max(ys)}
+        inside = all(v >= 0 for v in m.values())
+        ctx.log.info("[debug 真實位置，只供分析] 車身離藍色區邊緣：x−%.3f x+%.3f y−%.3f y+%.3f m → %s",
+                     m["x0"], m["x1"], m["y0"], m["y1"], "整台在藍色區內" if inside else "⚠ 有部分在藍色區外")

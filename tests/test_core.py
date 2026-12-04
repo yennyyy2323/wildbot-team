@@ -189,6 +189,14 @@ class CoreTests(unittest.TestCase):
                     robot.odom_yaw -= math.radians(3)
                 return r
 
+            # 重現 Unity（logs/20261204_190408_task2）：弧線轉向後 odom 位置比真實位置偏 3.3 cm（x 少），
+            # lane 要靠右牆修回來，不能只信 odom
+            def u_arc(self, ctx, attempt):
+                r = super().u_arc(ctx, attempt)
+                with robot.lock:
+                    robot.odom_pivot[0] -= 0.033
+                return r
+
         task = BiasedTask(self.robot)
         report = task.run()
         p = self.robot.true_pose()
@@ -217,11 +225,14 @@ class CoreTests(unittest.TestCase):
         descend = [e for e in task.ctx.journal if e["kind"] == "step" and e["name"] == "task2.cross_descend"][-1]
         print(f"  下橋後左右偏 {descend['data']['lateral_m']:+.3f} m")
         self.assertLess(abs(descend["data"]["lateral_m"]), 0.03)   # 左右（橋中線）誤差要小，不然會掉下橋
-        # 迴轉後：弧線結束在通道中線 x≈1.49、y≈-1.13，朝 +y（90°）
-        print(f"  迴轉後 laser ({p.x:.3f}, {p.y:.3f})，朝向 {p.yaw_deg:.1f}°，預期 (1.49, -1.13) 朝 90°；"
+        arc = [e for e in task.ctx.journal if e["kind"] == "step" and e["name"] == "task2.u_arc"][-1]
+        print(f"  迴轉後離通道中線 {arc['data']['lane_lateral_m']:+.3f} m（odom 算）")
+        self.assertIn("home", report["checkpoints"])
+        # 停車：laser 要在 (1.49, 1.695)，朝 +y；藍色區 x 1.19~1.79、y 1.35~1.94
+        print(f"  停車後 laser ({p.x:.3f}, {p.y:.3f})，朝向 {p.yaw_deg:.1f}°，預期 (1.49, 1.695) 朝 90°；"
               f"車身進到橋的範圍 {self.robot.forbidden_hits} 步")
-        self.assertAlmostEqual(p.x, 1.49, delta=0.05)
-        self.assertAlmostEqual(p.y, -1.155, delta=0.08)
+        self.assertAlmostEqual(p.x, 1.49, delta=0.03)     # odom 偷偏 3.3 cm，要靠右牆修回來
+        self.assertAlmostEqual(p.y, 1.695, delta=0.025)
         self.assertAlmostEqual(p.yaw_deg, 90, delta=4)
         self.assertEqual(self.robot.forbidden_hits, 0)
         self.assertEqual(self.robot.blocked_steps, 0)

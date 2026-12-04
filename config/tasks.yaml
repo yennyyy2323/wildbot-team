@@ -52,6 +52,15 @@ retry:
       no_retry: [arm_rejected, disconnected, aborted, error, no_clearance]   # 空間不夠：倒車會撞橋尾，不重試
       on_fail:
         stuck: [wait_and_retry]
+    task2.lane:
+      on_fail:                     # 不用 realign（它會轉回上坡方向）
+        collision: [wait_and_retry]
+        stuck: [wait_and_retry]
+    task2.park:
+      max_tries: 2
+      on_fail:
+        collision: [wait_and_retry]
+        stuck: [wait_and_retry]
     task2.u_approach:
       on_fail:
         collision: [wait_and_retry]
@@ -188,3 +197,17 @@ tasks:
     #   方向 +y（地圖）= 起點座標 −90°。右側（下牆）距離應約 1.85 − 1.49 = 0.36 m（跟出發時右側距離一樣）
     lane_x_sf: -0.074
     lane_heading_deg: -90
+    # ---- 回藍色區（lane → park）----
+    # 通道：右側是下牆 x=1.85，laser 在中線 x 1.49 時右牆垂直距離 0.36（跟出發時右側距離一樣）。
+    lane_right_wall_m: 0.36
+    lane_wall_max_dev_m: 0.15      # 右牆距離跟 0.36 差超過這個 → 不是下牆（掃到別的東西），改用 odom
+    lane_speed_mps: 0.15           # 通道行駛速度（之後加速再調）
+    park_slow_front_m: 0.60        # 通道終點：正前方（右牆 y=2）剩這麼多就換 park 慢慢進去
+    # 停車：藍色區 y 1.35 ~ 1.94（中心 1.645）、x 1.19 ~ 1.79（中心 1.49）。
+    #   俯視外形：laser 前 0.205、後 0.305 → 外形中心在 laser 後 0.05 → laser 要在 y 1.695 → 正前方 2.0 − 1.695 = 0.305
+    #   前後各剩約 4.5 cm（藍色區 0.59、車長 0.51）、左右各剩約 11 cm
+    park_front_m: 0.305
+    park_front_tol_m: 0.02         # 前後只有 ±4.5 cm 餘裕 → 停車誤差要 ≤ 2 cm
+    park_lateral_tol_m: 0.05       # 左右 ±11 cm 餘裕 → 停車左右偏要 ≤ 5 cm
+    park_speed_mps: 0.08
+    park_front_stop_m: 0.06        # 前方是矮牆：前輪前緣 0.11 再留 0.06 → 正前方 < 0.17 m 才擋

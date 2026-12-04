@@ -241,7 +241,7 @@ def line_errors(pose, x0, y0, heading):
 
 def drive_line(ctx, x0, y0, heading, to_along_m, speed=None, speed_at=None, front_stop_m=None,
                max_lateral_m=None, lateral_check=None, log_every_m=0.2, low_obstacle=False,
-               no_steer=None):
+               no_steer=None, lateral_source=None):
     """沿直線前進，邊走邊修正左右偏差，直到沿線進度 ≥ to_along_m。
 
     直線：過地圖點 (x0, y0)、方向 heading（rad）。進度、偏差都用 odom 位置算
@@ -260,6 +260,9 @@ def drive_line(ctx, x0, y0, heading, to_along_m, speed=None, speed_at=None, fron
     low_obstacle：前方確定是矮牆時 True → 防撞用前輪前緣，否則用夾爪（保守）。
     no_steer=(lo, hi)：沿線進度在這個範圍內不轉向（角速度 0），例如輪子正在撞上坡道台階時。
       這段期間朝向估計照樣用 odom 航向校正。
+    lateral_source(scan)：可選，回傳「用感測器直接量到的左右偏差」（例如側牆距離）或 None。
+      有值就用它來控制（odom 位置轉向後會累積幾公分誤差，牆是絕對參考）；None 時退回 odom。
+      odom 算的偏差一起記在 log 對照。
     """
     mon, robot = ctx.mon, ctx.robot
     speed = abs(speed or ctx.cfg["recovery"]["go_home"]["speed_mps"])
@@ -294,10 +297,16 @@ def drive_line(ctx, x0, y0, heading, to_along_m, speed=None, speed_at=None, fron
                 seg = (scan.odom.x, scan.odom.y, dyaw)
             est = wrap_rad(h0 + bias + dyaw)
             along, lateral = line_errors(scan.odom, x0, y0, heading)
+            odom_lateral = lateral
+            source = "odom"
+            if lateral_source is not None:
+                measured = lateral_source(scan)
+                if measured is not None:
+                    lateral, source = measured, "牆"
             if next_log is None or along >= next_log:
-                other = lateral_check(scan) if lateral_check else None
-                ctx.log.info("  沿線 %.2f / %.2f m，左右偏 %+.3f m%s，朝向誤差 %+.1f°，角速度 %+.2f",
-                             along, to_along_m, lateral,
+                other = lateral_check(scan) if lateral_check else (odom_lateral if source != "odom" else None)
+                ctx.log.info("  沿線 %.2f / %.2f m，左右偏 %+.3f m（%s）%s，朝向誤差 %+.1f°，角速度 %+.2f",
+                             along, to_along_m, lateral, source,
                              f"（另一種量法 {other:+.3f}）" if other is not None else "",
                              math.degrees(wrap_rad(est - heading)), w)
                 next_log = along + log_every_m
