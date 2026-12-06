@@ -15,9 +15,10 @@ import sys
 
 from robot import Robot
 from tasks.task1_panda import Task1Panda
+from tasks.task1_survey import Task1Survey
 from tasks.task2_bridge import Task2Bridge
 
-TASKS = {"task1": Task1Panda, "task2": Task2Bridge}
+TASKS = {"task1": Task1Panda, "survey": Task1Survey, "task2": Task2Bridge}
 
 
 def main():
@@ -28,12 +29,20 @@ def main():
     parser.add_argument("--start-state", default=None, help="從哪個狀態開始（除錯用）")
     parser.add_argument("--until", default=None, help="做完這個狀態就停（分段測試用）")
     parser.add_argument("--wait", type=float, default=None, help="等連線秒數")
+    parser.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
+                        help="臨時改任務參數（tasks.<任務>.KEY），例如 --set max_pandas=2")
     args = parser.parse_args()
 
     with Robot(args.backend, run_name=args.task, ip=args.ip) as robot:
         robot.wait_ready(timeout=args.wait)
         # 不再固定等 1 秒：狀態機開始時 ctx.remember_home() 會等到 LiDAR 就緒、車子停穩才記住起點
-        report = TASKS[args.task](robot).run(start_state=args.start_state, until=args.until)
+        task = TASKS[args.task](robot)
+        for item in args.set:
+            import yaml
+            key, _, value = item.partition("=")
+            task.params[key.strip()] = yaml.safe_load(value)
+            robot.log.info("臨時參數：%s = %r", key.strip(), task.params[key.strip()])
+        report = task.run(start_state=args.start_state, until=args.until)
     print(f"\n結果：{report['result']}　計分點：{list(report['checkpoints'])}　耗時 {report['elapsed_s']} 秒")
     sys.exit(0 if report["result"] == "DONE" else 1)
 

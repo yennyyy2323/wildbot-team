@@ -64,8 +64,17 @@ retry:
     task2.u_approach:
       on_fail:
         collision: [wait_and_retry]
+    task1.survey:                  # 巡視模式（tasks/task1_survey.py）：整段巡視算一步，時間上限看 survey.max_time_s
+      max_tries: 1
+      timeout_sec: 420
+    task1.return_start:
+      max_tries: 2
+      timeout_sec: 120
+      on_fail:
+        stuck: [wait_and_retry]
     task1.scan:
       max_tries: 2
+      timeout_sec: 90              # 掃 90° 約 15 秒（4 張 × YOLO 1280），留重試餘裕
       on_fail:
         not_found: [wait_and_retry]
     task1.approach:
@@ -131,7 +140,12 @@ tasks:
     model: models/panda_sim.pt     # 自己訓練的熊貓 YOLO（不進 git，label_panda.py + 訓練產生）
     detect_conf: 0.4
     scan_step_deg: 30              # 找熊貓：每轉幾度拍一張（相機水平視角約 ±38°）
-    scan_accept_m: 1.2             # 看到這麼近的熊貓就停止掃描（遠的骰子後面那隻可能撞骰子）
+    scan_sweep_deg: 90             # 掃描從起點朝向往左轉幾度：90° + 相機視角 ±37° 就涵蓋整個場地；
+                                   # 超過約 110° 車尾會擦到右牆。橘色起點鏡像要改成往右
+    scan_imgsz: 1280               # 掃描時 YOLO 用的解析度（遠處熊貓 2 m 外只有十幾個像素，640 常漏掉）
+    scan_conf: 0.3                 # 掃描時的信心門檻（遠處信心常只有 0.5 左右）
+    merge_radius_m: 0.4            # 掃描清單：估計位置這麼近的當成同一隻
+    target_match_m: 0.6            # 接近時：估計位置離目標這麼近才算同一隻
     spin_rate_radps: 0.25          # 繞 laser 原地轉的角速度（motion.spin_about_laser）
     # 相機模型（label_panda.py 擬合，再用 617 個已知距離的框校正，2026-12-05）
     camera_f_px: 408.5
@@ -162,7 +176,77 @@ tasks:
     # 停進藍色區：熊貓舉在車頭前約 0.25 m。在起點朝出發方向（−x）熊貓會落在藍色區外（x≈1.17 < 1.19），
     #   轉到起點座標 90°（朝 −y）再倒車到正後方 0.33 m → laser y≈1.67、熊貓 y≈1.42（藍色區 y 1.35～1.94）
     final_heading_deg: 90
-    final_rear_m: 0.33
+    final_rear_m: 0.33             # 最後一隻：熊貓在車頭前約 0.25 m → y≈1.42，在藍色區裡
+    final_rear_continue_m: 0.38    # 還要再出發：在這裡繞 laser 轉，車尾角（離 laser 0.33 m）才不會擦到後牆
+    # ---- 連續抓多隻（實體比賽；模擬只要 1 隻）----
+    max_pandas: 1                  # 抓幾隻就結束；0 = 不限隻數（掃不到可以抓的、或時間不夠就結束）
+                                   #   （run_task.py --set max_pandas=0 可以臨時改；模擬 1 隻就滿分）
+    trip_budget_s: 75              # 剩下的時間不夠一趟就不再出發
+    # ---- 熊貓顏色（模擬：熊貓長得一樣，顏色是底下板子的顏色）----
+    color_hues:                    # 板子顏色的 HSV 色相範圍（OpenCV 0～180），pad_color 數框下方的像素
+      orange: [5, 25]
+      blue: [95, 125]
+    color_min_frac: 0.05           # 該顏色像素至少佔取樣區這麼多（還要是第二名的 3 倍）才算看出來
+    skip_colors: []                # 不抓的顏色，例如 [orange]（實體比賽如果規定各抓各的顏色）；預設全部都抓
+    arm_release_sequence: [[95, 150, 0], [95, 150, 100], [120, 150, 50]]   # 放下：放低 → 張開 → 抬起
+    # 放下的位置：每隻一個朝向（起點座標，°），放滿了下一隻就夾著停好、結束。
+    #   起點座標 −135 = 地圖 +x+y 角落，熊貓約 (1.61, 1.81)。
+    #   藍色區只有 0.6 × 0.6 m、車子就佔了大半：放第 2 個位置時（試過 150），放完往後退會靠近後牆、轉向擦牆
+    #   （離線測試），不退又會掃到熊貓 → 模擬只放 1 隻 + 最後夾著 1 隻 = 最多 2 隻。實體場地再依大小加位置。
+    drop_headings_deg: [-135]
+    drop_backoff_m: 0.15           # 放下後倒退多少再轉（車頭角落離 laser 0.30 m，熊貓在 0.27 m，不退會掃到）
+    drop_offset_m: 0.27            # 放下的熊貓大約在 laser 前方多遠（記進「已送回清單」）
+    delivered_radius_m: 0.30       # 離已送回位置這麼近的熊貓不再去抓
+    zone_margin_m: 0.05            # 已經在藍色區（外擴這麼多）裡的熊貓不抓
+    path_clearance_m: 0.20         # 直線路徑離骰子 / 橋外框至少這麼遠（車寬一半；遠處位置估計有誤差，不再多加）
+    # ---- 巡視模式（run_task.py survey；第 1 步：只看不抓，tasks/task1_survey.py + core/explore_map.py）----
+    survey:
+      map_size_m: 9.0              # 格子地圖邊長（以起點為中心；場地 4 × 4 m，起點在角落 → 要 2 倍多）
+      cell_m: 0.05                 # 每格 5 cm
+      lidar_range_m: 6.0           # LiDAR 只用這麼近的點畫地圖（遠的點角度誤差放大）
+      field: field_task2_3         # 禁止區從哪個場地資訊讀
+      # 禁止區（場地資訊，不是熊貓）：橋（LiDAR 看不到坡道）、骰子（LiDAR 高度的切面比外形小，
+      #   2026-12-06 Unity 巡視在骰子 B 旁邊原地轉卡住兩次，logs/20261206_230741_survey）。實體場地不同就改這裡
+      keepout_field_boxes: [bridge, die_a, die_b]
+      keepout_blocks_view: [bridge, die_a, die_b]   # 也擋相機視線（橋平台、骰子都比相機高）
+      # 相機「看過」的範圍：YOLO 只學過 2.5 m 內的熊貓；2026-12-07 Unity 巡視：畫面邊緣（方位約 33°）、約 2 m 外的熊貓
+      #   YOLO 認不出來，卻被算成看過 → 只把 ±28°、1.8 m 內算巡視過（logs/20261207_002218_survey）
+      half_fov_deg: 28             # 相機水平視角約 ±38°，邊緣的熊貓常被切掉一半、認不出來
+      view_min_m: 0.35             # 太近的地面被夾爪擋住、熊貓腳出畫面
+      view_max_m: 1.8
+      detect_max_m: 3.0            # 估計距離超過這個的熊貓不記（太遠估不準，之後走近會再看到）
+      photo_step_deg: 30           # 拍照方向間隔
+      min_photo_m2: 0.08           # 這個方向能新看到的空地少於這個就不轉過去拍
+      tight_sweep_deg: [0, 90]     # 貼牆（起點）只在這個範圍轉（相對現在朝向，左正；超過約 110° 車尾擦右牆）
+      # 選巡視點
+      candidate_step_m: 0.25       # 候選點間隔
+      min_gain_m2: 0.20            # 每個巡視點至少要能新看到這麼多空地，否則巡視結束
+      path_cost_m2_per_m: 0.25     # 路徑每多 1 m，分數扣這麼多（偏好近的）
+      min_move_m: 0.30
+      max_viewpoints: 12
+      max_time_s: 360
+      # 車子淨空（離 LiDAR 障礙物 / 禁止區 / 熊貓的距離）
+      spin_clear_m: 0.38           # 巡視點：繞 laser 原地轉一圈，車尾角離 laser 0.33 m + 5 cm
+      drive_clear_m: 0.36          # 路線上每一格（轉折點也會原地轉，所以跟 spin 差不多）
+      escape_radius_m: 0.6         # 起點附近放寬淨空（起點貼牆：右 0.36、後 0.44 m）
+      escape_clear_m: 0.15
+      here_radius_m: 0.25          # 車子現在位置附近也放寬淨空（開到邊緣時才離得開）
+      panda_radius_m: 0.15         # 熊貓（LiDAR 看不到）規劃時當成這麼大的障礙物
+      panda_view_radius_m: 0.08    # 熊貓擋相機視線的半徑（Unity：橘熊貓在藍熊貓正後方，認不出來）
+      # 開車
+      speed_mps: 0.25
+      max_leg_m: 1.2               # 每段最多開這麼遠就停下來對齊地圖、重新規劃
+      max_legs: 10
+      turn_tol_deg: 4
+      goal_tol_m: 0.12
+      home_tol_m: 0.15
+      back_m: 0.10                 # 直行被擋住時往後退多少
+      settle_s: 0.2                # 停下來多久再取 LiDAR
+      # LiDAR 對齊地圖（修正 odom 位置 / 朝向誤差）
+      match_xy_m: 0.12
+      match_step_m: 0.03
+      match_yaw_deg: 6
+      match_accept_m: 0.06         # 對齊後平均還差超過這個 = 對不上，不修正、不畫進地圖（Unity 撞到骰子後曾錯修 0.3 m）
   task2:
     speed_mps: 0.25                # 一般行駛速度（2026-12-04 加速：0.15 → 0.25；Unity 直接設定速度、沒有慣性）
     leave_start_m: 0.6             # 離開起點：先往前直走（起點貼牆，不能原地轉）

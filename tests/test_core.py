@@ -20,6 +20,7 @@ from core.retry import RetryPolicy, load_policy, run_step  # noqa: E402
 from robot import wrap_rad  # noqa: E402
 from tests.fake_robot import FakeRobot  # noqa: E402
 from tasks.task1_panda import Task1Panda  # noqa: E402
+from tasks.task1_survey import Task1Survey  # noqa: E402
 from tasks.task2_bridge import Task2Bridge  # noqa: E402
 
 UNITY_LIKE_WALLS = [(-2.15, -2.0, 1.85, -2.0), (1.85, -2.0, 1.85, 2.0), (1.85, 2.0, -2.15, 2.0), (-2.15, 2.0, -2.15, -2.0),
@@ -239,34 +240,45 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(self.robot.blocked_steps, 0)
         # go_home（回起點）屬於之後的子任務：起點貼牆，通用 go_home 不一定進得去，到時改成任務專用路線再測
 
-    def test_task1_route(self):
-        # 任務 1（不寫死）：假相機 = 用擬合好的相機模型把熊貓投影成 YOLO 框（label_panda.project），
-        # 程式只看框 → 原地掃描找熊貓 → 估方位 / 距離接近 → 夾 → 原路返回
+    def make_fake_camera(self, task, occlusion=False, max_dist=3.5, max_bearing=37):
+        """假相機（max_dist / max_bearing：多遠、多偏還認得出來）：用 tasks.yaml 校正過的公式「反算」熊貓框（方位、框底）→ 測程式邏輯；
+        相機本身的準確度已用 617 個已知距離的框驗證（方位中位誤差 0.6°、近距離距離誤差 3 cm）。
+        也模擬夾走（夾緊 + 舉起時車前 0.5 m 內那隻消失）和放下（張開時出現在車頭前 0.27 m）。"""
         import label_panda as L
-        cam = [-0.0603, 0.0031, 0.2818, 0.2706, 408.5, 0.0949, -0.0176]
-        self.robot = FakeRobot(walls=UNITY_LIKE_WALLS[:4], start=(1.416, 1.648, math.pi))
         robot = self.robot
-        held = set()
+        scene = {name: (p[0], p[1]) for name, p in L.PANDAS.items() if p[2] == 0}
+        state = {"carried": None, "taken": [], "n_cmds": 0}
 
-        def fake_find(ctx, save_name=None):
-            # 理想相機：用 tasks.yaml 校正過的公式「反算」框的位置（方位、框底）→ 測程式邏輯；
-            # 相機本身的準確度已用 617 個已知距離的框驗證（方位中位誤差 0.6°、近距離距離誤差 3 cm）
-            t = robot.true_pose()
-            prm = task.params
+        def update_scene(t):
             cmds = getattr(robot, "arm_cmds", [])
+            for a1, _a2, g in cmds[state["n_cmds"]:]:
+                if g == 0 and a1 <= 60 and state["carried"] is None:
+                    near = [(math.hypot(x - t.x, y - t.y), n) for n, (x, y) in scene.items()]
+                    near = [v for v in near if v[0] < 0.5]
+                    if near:
+                        state["carried"] = min(near)[1]
+                        state["taken"].append(state["carried"])
+                        scene.pop(state["carried"])
+                elif g >= 100 and a1 >= 90 and state["carried"] is not None:
+                    scene[state["carried"] + "_dropped"] = (t.x + 0.27 * math.cos(t.yaw), t.y + 0.27 * math.sin(t.yaw))
+                    state["carried"] = None
+            state["n_cmds"] = len(cmds)
+
+        def fake_find(ctx, save_name=None, far=False):
+            t = robot.true_pose()
+            update_scene(t)
+            prm = task.params
             dets = []
-            for name, p in L.PANDAS.items():
-                if p[2] > 0:
+            for name, (x, y) in scene.items():
+                d = math.hypot(x - t.x, y - t.y)
+                b = math.degrees(wrap_rad(math.atan2(y - t.y, x - t.x) - t.yaw))
+                if not (0.15 < d < max_dist):
                     continue
-                d = math.hypot(p[0] - t.x, p[1] - t.y)
-                b = math.degrees(wrap_rad(math.atan2(p[1] - t.y, p[0] - t.x) - t.yaw))
-                if cmds and cmds[-1][2] == 0 and cmds[-1][0] <= 60 and d < 0.5:
-                    held.add(name)              # 夾緊又舉起：車前那隻被夾走了
-                if name in held or not (0.15 < d < 3.5):
-                    continue
+                if occlusion and L.occluded((t.x, t.y), (x, y)):
+                    continue                    # 視線被橋 / 骰子擋住（巡視測試用）
                 f = float(prm["camera_f_px"])
                 raw = (b - float(prm["bearing_b"])) / float(prm["bearing_k"])
-                if abs(raw) > 37:
+                if abs(raw) > max_bearing:
                     continue                    # 出了相機視角
                 u = 320 - f * math.tan(math.radians(raw))
                 ang = math.atan(float(prm["dist_c1"]) / (d - float(prm["dist_c0"])))
@@ -274,24 +286,139 @@ class CoreTests(unittest.TestCase):
                 if vb > 478:
                     continue                    # 太近：腳出畫面
                 hpx = 408 * 0.095 / max(d, 0.1)
-                dets.append((u - 0.35 * hpx, vb - hpx, u + 0.35 * hpx, vb, 0.9))
+                # 板子顏色：藍 / 橘熊貓才有；1.5 m 外看不出來（Unity 實測 2.2 m 外常判斷不出）
+                color = name.split("_")[0] if name.split("_")[0] in ("blue", "orange") and d < 1.5 else None
+                dets.append((u - 0.35 * hpx, vb - hpx, u + 0.35 * hpx, vb, 0.9, color))
             return dets
 
+        return fake_find, state, scene
+
+    def test_task1_survey(self):
+        # 任務 1 巡視模式（只看不抓）：不靠場地圖，自己選巡視點、找路，把熊貓都記下來，最後開回起點
+        def box(x0, x1, y0, y1):
+            return [(x0, y0, x1, y0), (x1, y0, x1, y1), (x1, y1, x0, y1), (x0, y1, x0, y0)]
+        # 骰子在 LiDAR 高度的切面（比俯視外框小）；車身進到橋 / 骰子俯視外框 → forbidden_hits
+        walls = UNITY_LIKE_WALLS[:4] + box(-1.44, -0.93, 0.86, 1.37) + box(-1.04, -0.57, -1.33, -0.87)
+        self.robot = FakeRobot(walls=walls, start=(1.416, 1.648, math.pi),
+                               forbidden_boxes=[(0.11, 0.91, -1.01, 0.98), (-1.61, -0.80, 0.71, 1.51),
+                                                (-1.21, -0.40, -1.50, -0.70)])
+        task = Task1Survey(self.robot)
+        task._load_yolo = lambda: None
+        task.find_panda, _state, scene = self.make_fake_camera(task, occlusion=True, max_dist=2.0, max_bearing=31)
+        # ↑ 照 2026-12-07 Unity 巡視：約 2 m 外、畫面邊緣（方位 33°）的熊貓 YOLO 認不出來
+        report = task.run()
+        sv = report["survey"]
+        found = []
+        for name, (x, y) in scene.items():
+            d = min((math.hypot(p["x"] - x, p["y"] - y) for p in sv["pandas"]), default=9)
+            if d < 0.15:
+                found.append(name)
+        p = self.robot.true_pose()
+        print(f"\n  任務 1 巡視：{report['result']}，{len(sv['viewpoints'])} 個巡視點、{sv['photos']} 張、"
+              f"已巡視 {sv['seen_m2']}/{sv['free_m2']} m²、{sv['elapsed_s']} 秒；找到 {found}（場上 {list(scene)}）；"
+              f"回到 ({p.x:.2f}, {p.y:.2f})；碰牆 {self.robot.blocked_steps} 步、進禁止區 {self.robot.forbidden_hits} 步")
+        self.assertEqual(report["result"], "DONE")
+        # 橘熊貓在藍熊貓正後方、東邊通道被藍熊貓擋住開不過去 → 只巡視看不到（Unity 也一樣），
+        # 要等第 2 步先抓走藍熊貓再補巡視。其他 4 隻都要找到（位置誤差 < 15 cm）
+        expect = sorted(n for n in scene if n != "orange")
+        self.assertEqual(sorted(n for n in found if n != "orange"), expect)
+        self.assertEqual(len(sv["pandas"]), len(found))                # 沒有重複 / 多出來的
+        self.assertEqual(self.robot.blocked_steps, 0)
+        self.assertEqual(self.robot.forbidden_hits, 0)
+        self.assertLess(math.hypot(p.x - 1.416, p.y - 1.648), 0.2)
+
+    def test_task1_route(self):
+        # 任務 1（不寫死，抓 1 隻）：原地掃描 → 估方位 / 距離接近 → 夾 → 原路返回 → 夾著停進藍色區
+        self.robot = FakeRobot(walls=UNITY_LIKE_WALLS[:4], start=(1.416, 1.648, math.pi))
         task = Task1Panda(self.robot)
         task._load_yolo = lambda: None
-        task.find_panda = fake_find
+        task.find_panda, state, _scene = self.make_fake_camera(task)
         report = task.run()
         p = self.robot.true_pose()
-        appr = [e for e in task.ctx.journal if e["name"] == "task1.approach"][-1]
-        print(f"\n  任務 1（假場地、假相機）：{report['result']}，計分點 {list(report['checkpoints'])}，夾到 {sorted(held)}；"
+        print(f"\n  任務 1（假場地、假相機）：{report['result']}，計分點 {list(report['checkpoints'])}，夾到 {state['taken']}；"
               f"停在 laser ({p.x:.3f}, {p.y:.3f}) 朝向 {p.yaw_deg:.1f}°（目標約 1.42, 1.67, −90°）")
         self.assertEqual(report["result"], "DONE")
-        self.assertEqual(sorted(held), ["blue"])                       # 選最近的藍熊貓
+        self.assertEqual(state["taken"], ["blue"])                     # 選最近的藍熊貓
+        self.assertEqual(state["carried"], "blue")                     # 最後一隻夾著不放
         # 停車：回到起點、轉到朝 −y、倒車到正後方 0.33 m → laser ≈ (1.42, 1.67)，熊貓在車頭前約 0.25 m（y≈1.42，在藍色區）
         self.assertAlmostEqual(p.x, 1.416, delta=0.04)
         self.assertAlmostEqual(p.y, 2.0 - 0.33, delta=0.03)
         self.assertLess(abs(math.degrees(wrap_rad(p.yaw + math.pi / 2))), 4)
         self.assertEqual(self.robot.blocked_steps, 0)
+
+    def test_task1_two_pandas(self):
+        # 連續抓 2 隻：藍（最近）→ 轉向藍色區角落放下 → 再掃描（跳過剛放下的、路徑被骰子 / 橋擋住的）→ 橘 → 夾著停好
+        self.robot = FakeRobot(walls=UNITY_LIKE_WALLS[:4], start=(1.416, 1.648, math.pi))
+        task = Task1Panda(self.robot)
+        task._load_yolo = lambda: None
+        task.params["max_pandas"] = 2
+        task.find_panda, state, scene = self.make_fake_camera(task)
+        report = task.run()
+        p = self.robot.true_pose()
+        drops = [d for d in task.ctx.memory["delivered"] if d]   # 任務自己記的放下位置（假相機的 scene 位置不準）
+        drop = drops[0] if drops else None
+        print(f"\n  任務 1 連續 2 隻：{report['result']}，夾過 {state['taken']}，最後夾著 {state['carried']}；"
+              f"藍熊貓放在 {tuple(round(v, 2) for v in drop) if drop else None}（藍色區 x 1.19~1.79、y 1.35~1.94）；"
+              f"停在 laser ({p.x:.3f}, {p.y:.3f}) 朝向 {p.yaw_deg:.1f}°")
+        self.assertEqual(report["result"], "DONE")
+        self.assertEqual(state["taken"], ["blue", "orange"])
+        self.assertEqual(state["carried"], "orange")
+        self.assertTrue(drop and 1.19 < drop[0] < 1.79 and 1.35 < drop[1] < 1.94)   # 放下的熊貓在藍色區裡
+        self.assertAlmostEqual(p.y, 2.0 - 0.33, delta=0.04)
+        self.assertEqual(self.robot.blocked_steps, 0)
+
+    def test_task1_unlimited(self):
+        # max_pandas: 0（不限隻數）：一隻一隻送回，直到掃描範圍內沒有可以抓的 → 正常結束（DONE）
+        self.robot = FakeRobot(walls=UNITY_LIKE_WALLS[:4], start=(1.416, 1.648, math.pi))
+        task = Task1Panda(self.robot)
+        task._load_yolo = lambda: None
+        task.params["max_pandas"] = 0
+        task.find_panda, state, scene = self.make_fake_camera(task)
+        report = task.run()
+        p = self.robot.true_pose()
+        print(f"\n  任務 1 不限隻數：{report['result']}，夾過 {state['taken']}，最後夾著 {state['carried']}；"
+              f"停在 laser ({p.x:.3f}, {p.y:.3f})；放下的 {[(k, tuple(round(v, 2) for v in xy)) for k, xy in scene.items() if 'dropped' in k]}")
+        self.assertEqual(report["result"], "DONE")
+        self.assertEqual(state["taken"][:2], ["blue", "orange"])
+        # 放下的位置（任務自己記的；假相機的 scene 要等下一次拍照才更新位置，不準）都在藍色區裡
+        drops = [d for d in task.ctx.memory["delivered"] if d]
+        self.assertEqual(len(drops) + (1 if state["carried"] else 0), len(state["taken"]))   # 放下的 + 最後夾著的
+        for x, y in drops:
+            self.assertTrue(1.19 < x < 1.79 and 1.35 < y < 1.94, (x, y))
+        if len(drops) == 2:                                   # 兩隻放在不同位置（不疊在一起）
+            self.assertGreater(math.hypot(drops[0][0] - drops[1][0], drops[0][1] - drops[1][1]), 0.2)
+        self.assertEqual(self.robot.blocked_steps, 0)
+
+    def test_task1_skip_orange(self):
+        # skip_colors [orange]：橘熊貓遠處看不出顏色（先記進清單），靠近看出是橘色 → 不抓、回 scan 選別隻
+        self.robot = FakeRobot(walls=UNITY_LIKE_WALLS[:4], start=(1.416, 1.648, math.pi))
+        task = Task1Panda(self.robot)
+        task._load_yolo = lambda: None
+        task.params["max_pandas"] = 0
+        task.params["skip_colors"] = ["orange"]
+        task.find_panda, state, _scene = self.make_fake_camera(task)
+        report = task.run()
+        print(f"\n  任務 1 不抓橘色：{report['result']}，夾過 {state['taken']}")
+        self.assertEqual(report["result"], "DONE")
+        self.assertEqual(state["taken"][0], "blue")
+        self.assertNotIn("orange", state["taken"])
+        self.assertEqual(self.robot.blocked_steps, 0)
+
+    def test_pad_color(self):
+        # 板子顏色：合成影像（草地綠 + 框下方一塊橘 / 藍板子）
+        import numpy as np
+        from tasks.task1_panda import pad_color
+        self.robot = type("NoRobot", (), {"close": lambda _self: None})()   # tearDown 會呼叫 close
+        hues = {"orange": [5, 25], "blue": [95, 125]}
+        for name, bgr in (("orange", (0, 140, 255)), ("blue", (230, 120, 20))):
+            img = np.zeros((480, 640, 3), np.uint8)
+            img[:] = (40, 160, 40)                                  # 草地
+            img[300:330, 280:360] = bgr                             # 板子
+            img[240:310, 300:340] = (220, 200, 210)                 # 熊貓（白紫）
+            self.assertEqual(pad_color(img, (300, 240, 340, 310), hues)[0], name)
+        img = np.zeros((480, 640, 3), np.uint8)
+        img[:] = (40, 160, 40)
+        self.assertIsNone(pad_color(img, (300, 240, 340, 310), hues)[0])   # 只有草地 → 看不出來
 
     @unittest.skip("已知限制：通用 go_home 改用實測車身後誤差 0.6~0.8 m 且不穩定；做「回起點」子任務時改成專用路線再恢復")
     def test_go_home_open_area(self):

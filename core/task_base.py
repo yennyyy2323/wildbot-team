@@ -86,7 +86,8 @@ class TaskStateMachine:
                         log.info("到達 --until %s，停止", until)
                         state = DONE
                         break
-                    state = s.next
+                    # 步驟可以在結果裡指定下一個狀態（例如任務 1 放下熊貓後「再找下一隻」或「結束」）
+                    state = result.data.get("next_state", s.next)
                     continue
                 give_up = result.data.get("give_up", "abort")
                 log.error("狀態 %s 放棄（%s）→ %s", state, result.short(), give_up)
