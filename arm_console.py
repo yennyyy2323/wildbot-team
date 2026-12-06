@@ -12,6 +12,14 @@
     q                → 結束
 
 所有輸入過的指令和結果都記在 log（arm_console.json），找到能夾起來的組合後把那幾行告訴我。
+
+開門模式（場景 Task2_3_BridgeDoor）：
+    .\\.venv\\Scripts\\python.exe wildbot_workspace/team/arm_console.py --door
+先跑任務 3 的前半段（開到門前 → 顏色找門把 → 轉到壓門把的位置，停在 aim），再讓你輸入指令試壓門把：
+    a 57 150 100 → a 57 150 0 → a 65 150 0 → a 73 150 0 → a 85 150 0   （夾爪合起來，從上面一步步往下壓）
+    f 0.03 → f 0.03 → f 0.05                                            （壓著門把往前推）
+    （2026-12-05 手動成功的順序；手臂停在約 74° = 壓到門把）
+找到能把門壓開的組合後告訴我（記在 arm_console.json）。
 """
 
 import argparse
@@ -31,16 +39,25 @@ def main():
     parser.add_argument("--dist", type=float, default=0.40, help="laser 停在離熊貓幾公尺")
     parser.add_argument("--no-approach", action="store_true", help="不要開到熊貓前（原地測手臂）")
     parser.add_argument("--wait", type=float, default=None)
+    parser.add_argument("--door", action="store_true", help="先跑任務 3 開到門把前（Task2_3_BridgeDoor）")
     args = parser.parse_args()
 
     with Robot(args.config, run_name="arm_console") as robot:
         log = robot.log
         robot.wait_ready(timeout=args.wait)
-        ctx = TaskContext(robot, load_task_config(robot.cfg), "arm_console")
-        ctx.start_task_timer(3600)
-        ctx.remember_home()
         history = []
-        if not args.no_approach:
+        if args.door:
+            from tasks.task3_door import Task3Door
+            task = Task3Door(robot)
+            report = task.run(until="aim")
+            log.info("任務 3 前半段：%s", report["result"])
+            ctx = task.ctx
+            ctx.start_task_timer(3600)
+        else:
+            ctx = TaskContext(robot, load_task_config(robot.cfg), "arm_console")
+            ctx.start_task_timer(3600)
+            ctx.remember_home()
+        if not args.no_approach and not args.door:
             robot.set_arm(axis1=120, axis2=150, gripper=50)
             log.info("轉向：%s", motion.arc_turn(ctx, 90, speed=0.08, laser_radius_m=0.0).short())
             pose = ctx.pose()

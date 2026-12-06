@@ -86,6 +86,20 @@ retry:
       on_fail:
         collision: [wait_and_retry]
         stuck: [wait_and_retry]
+    task3.find_handle:
+      on_fail:
+        not_found: [wait_and_retry]   # 不要原地轉找（會轉離門）
+    task3.approach_handle:
+      on_fail:
+        collision: [wait_and_retry]
+        not_found: [wait_and_retry]
+    task3.aim:
+      max_tries: 2
+    task3.press:
+      max_tries: 1                 # 沒壓到會自己換 press_variants、回 aim
+      timeout_sec: 90              # 8 個手臂動作 × 5 秒 + 邊壓邊推
+    task3.open_wide:
+      max_tries: 1
     task2.climb:
       max_tries: 3                 # 對應 tasks.task2.climb_speeds_mps 的三個速度
       timeout_sec: 40
@@ -345,3 +359,68 @@ tasks:
     park_lateral_tol_m: 0.05       # 左右 ±11 cm 餘裕 → 停車左右偏要 ≤ 5 cm
     park_speed_mps: 0.08
     park_front_stop_m: 0.06        # 前方是矮牆：前輪前緣 0.11 再留 0.06 → 正前方 < 0.17 m 才擋
+
+  task3:
+    # 開門（tasks/task3_door.py）。路線用「起點座標系」（x = 出發車頭方向、y = 左方），不寫死地圖座標
+    # 找門把：顏色（金色直桿 + 橫桿 + 圓球）。COCO YOLO 的 sports ball 在門前 0.85 m 常認不出來（2026-12-05）
+    handle_hsv_lo: [8, 50, 60]     # OpenCV HSV（色相 0～180）；門板 / 石牆飽和度 < 20、草地色相 55、竹牆偏藍
+    handle_hsv_hi: [28, 255, 255]
+    handle_min_px: 150             # 金色像素至少這麼多才算找到（0.85 m 時約 2200）
+    handle_shots: 3                # 找門把拍幾張取中位數
+    handle_ref_left_m: -0.089      # 手動開門成功時（門前 0.85 m）圓球在 laser 左方 −0.089 m（= 右方 8.9 cm）
+    handle_protrude_m: 0.05        # 門把圓球凸出門面多少（相機畫面估計）
+    out_m: 1.77                    # 起點往前直走到走道口（地圖 x ≈ −0.35：橋 x ≥ 0.11 和骰子 A x ≤ −0.80 中間）
+    lane_left_m: 1.70              # 再往左開到門前那條線（地圖 y ≈ −0.05：骰子 A y ≥ 0.71、B y ≤ −0.70 中間，門把約在 y −0.05）
+    cruise_speed: 0.2
+    approach_speed: 0.08
+    spin_rate_radps: 0.5
+    wall_fit_half_deg: 15          # 擬合正前方門牆用的扇形半寬
+    square_tol_deg: 1.5            # 車頭偏離正對門牆超過這個就轉回來
+    look_wall_m: 0.85              # 停在離門牆這麼遠找門把（太近圓球會被夾爪擋 / 出畫面）
+    door_front_stop_m: 0.05        # 接近門時的防撞餘裕（夾爪前緣 0.22 + 這個）
+    arm_look: [120, 150, 50]       # 手臂抬起，不擋相機
+    # 壓門把（2026-12-05 23:51 手動成功，logs/20261205_234521_arm_console）：
+    #   門前 0.85 m → 往前 0.40（離門牆 0.45）→ 往右轉 25°（turn_by，繞右側轉軸）→ 真實離門牆垂直 0.31 m、偏 −24°
+    pre_turn_wall_m: 0.45          # 轉向前 laser 離門牆
+    # LiDAR 門縫（鉸鏈那側，牆後 2～12 cm 的一排點）當左右基準：轉向前把門縫對到 laser 右方 0.46 m
+    #   （2026-12-06 第 6、7 次第一下就壓到門把時門縫在 −0.461 / −0.467；第 8 次 −0.445 時夾爪落在圓球尾端旁）
+    gap_ref_m: -0.464              # 門縫在 laser 左方幾公尺（負 = 右方）
+    gap_search_m: 0.10             # 只在目標附近 ±這麼多找門縫
+    gap_tol_m: 0.006               # 差超過這麼多就修
+    gap_fix_back_m: 0.25           # 修左右：倒退這麼多，再沿修正過的線開回來
+    gap_fix_tries: 2
+    press_turn_deg: -25            # 往右轉（turn_by：跟手動一樣繞右側轉軸，laser 會往前、往右移一點）
+    press_angle_deg: -24           # 轉完車頭偏離「正對門牆」的角度（門牆擬合量，右負）
+    press_perp_m: 0.31             # 轉完 laser 離門牆的垂直距離
+    press_variants: [0.0, -0.02, 0.02]   # 沒壓到門把時依序改垂直距離再試（加在 press_perp_m 上）
+    press_raise_back_m: 0.06       # 舉手臂前先退開這麼多（夾爪舉起的圓弧才不會從下面撞到門把），舉完再往前
+    # 夾爪合起來，從門把上方一步步往下壓（axis1 越大越低）；手動成功時手臂停在約 74°
+    #   2026-12-06 Unity 自動：同樣位置但手臂停在 68°、門鎖沒開 → 目標加深到 105（誤差越大、馬達出力越大）
+    #   第 1 個姿勢（aim 舉手臂時用）夾爪直接合起來：第 8 次先張開再合，合的時候夾到圓球、手臂被帶歪
+    press_arm: [[57, 150, 0], [60, 150, 0], [65, 150, 0], [73, 150, 0], [79, 150, 0], [85, 150, 0],
+                [95, 150, 0], [105, 150, 0]]
+    press_stall_deg: 2.5           # 手臂比目標少超過這麼多 = 被門把擋住 = 壓到了（沒擋住時手臂都會多走 1～2°；
+                                   #   第 9 次 79 → 74.1（少 4.9）其實是壓到了，跟手動 79 → 73.6 一樣）
+    press_slip_deg: 10             # 壓到之後手臂一下子到達目標、比上次被擋住多走這麼多 = 夾爪滑掉
+    press_expect_max: 85           # 手臂順利到這裡都沒被擋住 = 沒壓到門把（門把在 68～74°），提早結束不再往下壓
+    push_m: 0.25                   # 壓著門把最多往前推多遠（手動：推 0.19 m 後卡住，門已經開了）
+    press_probe_from: 85           # 手臂目標 85 被擋住（停在約 74）才開始推（手動成功：85 壓著時推 f 0.03 兩次門就開了；
+                                   #   第 10 次在目標 79 就推 4.6 cm，夾爪從門把上滑掉）
+    press_probe_m: 0.02            # 每次推多遠（手動 f 0.03 實際走 2 cm），推一次量一次門的角度
+    push_speed: 0.05
+    door_open_min_deg: 7           # LiDAR 量到門轉超過這個 = 門鎖開了（門鎖著時只量到 2～4°；第 7 次開了量到 10.1～10.8°）
+    stuck_sec: 1.5                 # 推門時位置這麼久沒變 = 推不動
+    # 推開門（門鎖開了之後）：門口地上有石頭門檻，車子過不去（2026-12-06 錄影：前輪頂到門檻、車頭被墊高）
+    #   → 車子停在門檻前，用手臂往前、往下伸把門板推開。門往外開、鉸鏈在 y ≈ +0.30（門縫那側）
+    open_target_deg: 70            # 參考 CastleScore：門轉 > 65° 算推開，多留 5°
+    wide_back_m: 0.35              # 先倒退多少再轉回正對門（要留距離給 drive_line 修左右約 7 cm；0.15 時修不完、車頭還斜 9°）
+    side_wall_center_deg: 35       # 量朝向用門「旁邊」的牆：往左（把手那側）35° ± 10°，避開轉開的門板
+    side_wall_half_deg: 10
+    wide_stage_m: 0.40             # 先開到推門線上離門牆這麼遠的點，轉正後再往前到門檻
+    wide_gap_m: 0.38               # 推門時 laser 在門縫左方多少（車身 −0.28～+0.09，在門中間偏把手那側）
+    wide_stop_m: 0.13              # laser 離門牆多遠停（前輪在 laser 前 0.11，第 12 次 0.116 m 時前輪頂到門檻）
+    # 手臂往前伸推門（axis1 越小越往前；57 ≈ 門把高度、離 laser 約 0.3 m；0 ≈ 往前平伸到約 0.5 m）⚠ Unity 還沒試過
+    wide_arm: [[57, 150, 0], [45, 150, 0], [35, 150, 0], [25, 150, 0], [15, 150, 0], [5, 150, 0]]
+    door_behind_min_m: 0.04        # 門牆後面超過這麼深的點才算門板（排除牆面本身的雜訊）
+    door_width_m: 0.80             # 門板最深到牆後面多遠（門寬，取大一點）
+    door_lateral_m: 0.80           # 離「車子正對牆的垂足」左右多遠內的點才算

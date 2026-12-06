@@ -17,8 +17,9 @@ from robot import Robot
 from tasks.task1_panda import Task1Panda
 from tasks.task1_survey import Task1Survey
 from tasks.task2_bridge import Task2Bridge
+from tasks.task3_door import Task3Door
 
-TASKS = {"task1": Task1Panda, "survey": Task1Survey, "task2": Task2Bridge}
+TASKS = {"task1": Task1Panda, "survey": Task1Survey, "task2": Task2Bridge, "task3": Task3Door}
 
 
 def main():

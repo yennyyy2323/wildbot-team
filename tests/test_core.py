@@ -22,6 +22,7 @@ from tests.fake_robot import FakeRobot  # noqa: E402
 from tasks.task1_panda import Task1Panda  # noqa: E402
 from tasks.task1_survey import Task1Survey  # noqa: E402
 from tasks.task2_bridge import Task2Bridge  # noqa: E402
+from tasks.task3_door import Task3Door  # noqa: E402
 
 UNITY_LIKE_WALLS = [(-2.15, -2.0, 1.85, -2.0), (1.85, -2.0, 1.85, 2.0), (1.85, 2.0, -2.15, 2.0), (-2.15, 2.0, -2.15, -2.0),
                     (-0.5, -0.6, -0.5, 0.2)]          # 加一面內牆，讓掃描比對有特徵
@@ -419,6 +420,110 @@ class CoreTests(unittest.TestCase):
         img = np.zeros((480, 640, 3), np.uint8)
         img[:] = (40, 160, 40)
         self.assertIsNone(pad_color(img, (300, 240, 340, 310), hues)[0])   # 只有草地 → 看不出來
+
+    def test_door_angle(self):
+        # 門的角度（LiDAR）：合成門牆（x = −2.143，法向朝 −x）+ 鉸鏈在 y = +0.30、往牆後面轉 θ 的門板
+        from tasks.task3_door import door_angle_from_points
+        self.robot = type("NoRobot", (), {"close": lambda _self: None})()   # tearDown 會呼叫 close
+        line = (-2.143, -0.10, math.pi)                       # 垂足、法向（從車子指向牆 = −x）
+        for theta in (0, 20, 45, 70, 85):
+            pts = [(-2.143, y / 100) for y in range(-120, -30, 2)]          # 門左邊的牆
+            pts += [(-2.143, y / 100) for y in range(32, 120, 2)]           # 門右邊的牆
+            th = math.radians(theta)
+            for k in range(1, 30):                                          # 門板（寬 0.6 m）
+                s_ = 0.6 * k / 30
+                pts.append((-2.143 - s_ * math.sin(th), 0.30 - s_ * math.cos(th)))
+            ang, n = door_angle_from_points(pts, line, 0.04, 0.8, 0.8)
+            if theta < 10:
+                self.assertIsNone(ang)                        # 關著：牆後面沒有點
+            else:
+                self.assertIsNotNone(ang, theta)
+                self.assertAlmostEqual(ang, theta, delta=3, msg=f"θ={theta}")
+
+    def test_task3_press_runs(self):
+        # 任務 3 壓門把 + 邊壓邊推：假場地沒有門，門不會開 → 換 press_variants 重試 → 放棄（ABORTED）。
+        # 重點是 aim / press 的每個分支都真的跑到（2026-12-06 曾經少了函式，在 Unity 才當掉）
+        cfg_field = load_task_config(FakeRobot(walls=UNITY_LIKE_WALLS[:4]).cfg)["field_task2_3"]
+        boxes = [tuple(cfg_field["obstacles"]["die_a"]), tuple(cfg_field["obstacles"]["die_b"]), tuple(cfg_field["bridge"])]
+        die_a_cut = [(-1.44, 0.86, -0.93, 0.86), (-0.93, 0.86, -0.93, 1.37), (-0.93, 1.37, -1.44, 1.37), (-1.44, 1.37, -1.44, 0.86)]
+        self.robot = FakeRobot(walls=UNITY_LIKE_WALLS[:4] + die_a_cut, start=(1.416, 1.648, math.pi), forbidden_boxes=boxes)
+        task = Task3Door(self.robot)
+        knob = (-2.10, -0.06)
+        cam = task.cfg["tasks"]["task1"]
+        robot = self.robot
+
+        def fake_handle(ctx, save_name=None):
+            t = robot.true_pose()
+            b = math.degrees(wrap_rad(math.atan2(knob[1] - t.y, knob[0] - t.x) - t.yaw))
+            raw = (b - float(cam["bearing_b"])) / float(cam["bearing_k"])
+            if abs(raw) > 37:
+                return None
+            u = 320 - float(cam["camera_f_px"]) * math.tan(math.radians(raw))
+            return {"ball_u": u, "ball_v": 203.0, "ball_px": 21, "rod_u": u - 52, "area": 2200}
+
+        class Res:
+            def __init__(self, after):
+                self.after = after
+
+        def fake_arm(ctx, pose):                       # 門把在 axis1 71° 擋住手臂
+            a1 = float(pose[0])
+            got = min(a1, 71.0) if 70 <= a1 <= 100 else a1
+            return Res([got, float(pose[1]), float(pose[2]), float(pose[2])])
+
+        task.find_handle_px = fake_handle
+        task.arm = fake_arm
+        report = task.run()
+        states = [s_["state"] for s_ in report["states"]]
+        print(f"\n  任務 3 壓門把（假場地沒有門）：{report['result']}，狀態 {states}")
+        self.assertEqual(report["result"], "ABORTED")
+        self.assertIn("press", states)
+        self.assertGreaterEqual(states.count("aim"), 2)               # 門沒開 → 回 aim 重試
+        self.assertTrue(all("Error" not in (s_.get("detail") or "") for s_ in report["states"]), report["states"])
+        # 不檢查 blocked_steps：假場地門的位置是實心牆，「推門」本來就會頂到牆
+
+    def test_task3_to_handle(self):
+        # 任務 3 前半段：起點 → 走道口 → 左轉 → 門前那條線 → 右轉 → 找門把（假相機）→ 停在門把前
+        cfg_field = load_task_config(FakeRobot(walls=UNITY_LIKE_WALLS[:4]).cfg)["field_task2_3"]
+        boxes = [tuple(cfg_field["obstacles"]["die_a"]), tuple(cfg_field["obstacles"]["die_b"]), tuple(cfg_field["bridge"])]
+        die_a_cut = [(-1.44, 0.86, -0.93, 0.86), (-0.93, 0.86, -0.93, 1.37), (-0.93, 1.37, -1.44, 1.37), (-1.44, 1.37, -1.44, 0.86)]
+        # 門牆開一條門縫（鉸鏈那側 y ≈ +0.30）：門板邊緣是一段往牆後延伸的面，LiDAR 會打到一排點
+        door_wall = [(-2.15, 2.0, -2.15, 0.30), (-2.15, 0.20, -2.15, -2.0), (-2.15, 0.30, -2.25, 0.30)]   # 假 LiDAR 射線少，門縫開寬一點才打得到 2 點以上
+        self.robot = FakeRobot(walls=UNITY_LIKE_WALLS[:3] + door_wall + die_a_cut, start=(1.416, 1.648, math.pi),
+                               forbidden_boxes=boxes)
+        task = Task3Door(self.robot)
+        task._load_yolo = lambda: None
+        # 門把圓球（地圖）：手動成功那次，停在門前 0.85 m 時圓球在 laser 右方（+y）8.9 cm
+        knob = (-2.10, -0.06)                          # 真實：laser y −0.149 時圓球在右方 0.089 → y ≈ −0.06
+        cam = task.cfg["tasks"]["task1"]
+        robot = self.robot
+
+        def fake_handle(ctx, save_name=None):
+            t = robot.true_pose()
+            b = math.degrees(wrap_rad(math.atan2(knob[1] - t.y, knob[0] - t.x) - t.yaw))
+            raw = (b - float(cam["bearing_b"])) / float(cam["bearing_k"])
+            if abs(raw) > 37:
+                return None
+            u = 320 - float(cam["camera_f_px"]) * math.tan(math.radians(raw))
+            return {"ball_u": u, "ball_v": 203.0, "ball_px": 21, "rod_u": u - 52, "area": 2200}
+
+        task.find_handle_px = fake_handle
+        report = task.run(until="aim")
+        t = self.robot.true_pose()
+        # 目標 = 手動開門成功時的真實位置：laser (−1.83, −0.14)、朝向 156°（離門牆垂直 0.31 m）
+        print(f"\n  任務 3 到壓門把的位置：{report['result']}，laser ({t.x:.3f}, {t.y:.3f}) 朝向 {t.yaw_deg % 360:.1f}°"
+              f"（手動成功時 −1.83, −0.14, 156°）；碰牆 {self.robot.blocked_steps} 步、"
+              f"車身進到骰子 / 橋 {self.robot.forbidden_hits} 步")
+        self.assertEqual(report["result"], "DONE")
+        self.assertAlmostEqual(t.x, -2.143 + 0.31, delta=0.03)
+        self.assertAlmostEqual(t.y, -0.14, delta=0.05)
+        self.assertLess(abs(t.yaw_deg % 360 - 156), 2.5)
+        gap = task.door_gap_lat(task.ctx)                      # 壓門把位置：門縫應該在 laser 右方約 0.46 m
+        print(f"  壓門把位置的門縫：{gap}")
+        self.assertIsNotNone(gap)
+        # 轉向前已用門縫對到 −0.464；轉完的左右位移跟轉軸模型有關（Unity 第 6、7 次幾乎不變，假機器人約 +3 cm），只檢查量得到
+        self.assertTrue(-0.52 < gap < -0.40, gap)
+        self.assertEqual(self.robot.blocked_steps, 0)
+        self.assertEqual(self.robot.forbidden_hits, 0)
 
     @unittest.skip("已知限制：通用 go_home 改用實測車身後誤差 0.6~0.8 m 且不穩定；做「回起點」子任務時改成專用路線再恢復")
     def test_go_home_open_area(self):
