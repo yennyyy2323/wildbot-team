@@ -410,7 +410,8 @@ class Task3Door(TaskStateMachine):
                                  f"{ang:.0f}°" if ang is not None else "量不到", n)
                     if ang is not None and ang >= float(p["door_open_min_deg"]):
                         ctx.checkpoint("door_open")
-                        return StepResult.success(f"門開了：{ang:.0f}°（壓著門把推了 {pushed:.2f} m）", door_deg=ang)
+                        ang = self.keep_pushing(ctx, ang, pushed)
+                        return StepResult.success(f"門開了：{ang:.0f}°（壓著門把慢慢推）", door_deg=ang)
         self.find_handle_px(ctx, f"pressed_{attempt}")
         why = "夾爪滑掉" if slipped else ("壓到了但門沒開" if pressed else "沒壓到門把")
         variants = p["press_variants"]
@@ -425,6 +426,27 @@ class Task3Door(TaskStateMachine):
         if pushed > 0.005:
             motion.drive_distance(ctx, -pushed, 0.05, rear_stop_m=0.05)
         return StepResult.success(f"{why}，重新對準", next_state="aim")
+
+    def keep_pushing(self, ctx, ang, pushed):
+        """門鎖開了之後不放開、不後退：手臂繼續壓著，慢慢往前推（slow_push_step_m / slow_push_speed），
+        每推一段量一次門的角度，到 open_target_deg 或推不動（連續 2 次）或推了 slow_push_max_m 就停。
+        （2026-12-07 組內決定：不要後退再衝，實體車怕撞壞。推不到目標時 open_wide 才退回去慢慢衝）"""
+        p = self.params
+        target = float(p["open_target_deg"])
+        extra, stuck = 0.0, 0
+        while ang is not None and ang < target and extra < float(p["slow_push_max_m"]) and stuck < 2:
+            r = self.push(ctx, float(p["slow_push_step_m"]), float(p["slow_push_speed"]), 0.0, "慢慢推門")
+            moved = float(r.data.get("travelled_m", 0.0))
+            extra += moved
+            stuck = stuck + 1 if moved < 0.005 else 0
+            a2, n = self.door_angle(ctx)
+            ctx.log.info("  再推 %.2f m（共 %.2f m），門的角度：%s（%d 點）", extra, pushed + extra,
+                         f"{a2:.0f}°" if a2 is not None else "量不到", n)
+            if a2 is not None:
+                ang = a2
+        ctx.memory["door_deg"] = ang
+        ctx.log.info("  慢慢推完：門 %s（目標 %.0f°）", f"{ang:.0f}°" if ang is not None else "量不到", target)
+        return ang if ang is not None else float("nan")
 
     def remember_wall(self, ctx):
         """推門前（門還關著）：把門牆記成地圖上的直線 → ctx.memory["door_line"] = (垂足 x, 垂足 y, 法向角)。
@@ -482,23 +504,25 @@ class Task3Door(TaskStateMachine):
         ctx.log.info("  %s：往前 %.3f m%s", label, travelled, "（推不動，停下）" if stuck else "")
         return StepResult.success(f"{label}：往前 {travelled:.2f} m", travelled_m=travelled, stuck=stuck)
 
-    def side_wall_delta(self, ctx):
-        """用門「旁邊」那段不會動的牆量車頭偏離正對門牆幾度（左正）：門開了以後正前方的門板是斜的，不能拿來量。
-        扇形中心 side_wall_center_deg（往把手那側，門板外面的牆），量不到回傳 None。"""
+    def side_wall_delta(self, ctx, nd):
+        """門開了以後量車頭偏離正對門牆幾度（左正）：整圈 LiDAR 找「最長的一條直線」= 門牆
+        （門兩邊的牆在同一條線上，比 0.8 m 的門板長），只接受法向離預期 ±side_wall_tol_deg 內的。
+        2026-12-06 Unity（logs/20261206_230457_task3）：原本只看左邊 25～45° 扇形，車子轉了 −41° 之後
+        扇形打到轉開的門板，量出 −30 / −64 / −36° 亂跳，車頭轉到跟牆平行 → open_wide 超時。量不到回傳 None。"""
         p = self.params
-        dist, ang, lin, n = wall_distance(ctx.scan(), float(p["side_wall_center_deg"]), float(p["side_wall_half_deg"]), 2.0)
-        if dist is None or lin < 0.9:
+        expect = wrap_rad(nd - ctx.heading)                  # 預期：從 laser 指向門牆的法向（laser 座標）
+        r = wall_line_ransac(ctx.scan(), expect, float(p["side_wall_tol_deg"]), float(p["side_wall_range_m"]),
+                             min_inliers=int(p["side_wall_min_pts"]))
+        if r is None:
             return None
-        delta = wrap_rad(math.pi / 2 - ang)
-        if delta > math.pi / 2:
-            delta -= math.pi
-        return delta
+        _dist, normal, n = r
+        return -normal                                       # 車頭往左偏 δ，牆的法向看起來在 −δ
 
     def square_side(self, ctx, nd):
         """用門旁邊的牆把車頭轉回正對門（法向 nd）。門板轉開了不能用正前方的牆量。"""
         p = self.params
         for _ in range(3):
-            delta = self.side_wall_delta(ctx)
+            delta = self.side_wall_delta(ctx, nd)
             if delta is None:
                 ctx.log.warning("  門旁邊的牆量不到，朝向照 odom")
                 turn = math.degrees(wrap_rad(nd - ctx.heading))
@@ -510,69 +534,180 @@ class Task3Door(TaskStateMachine):
                 return
             motion.spin_about_laser(ctx, turn, float(p["spin_rate_radps"]))
 
+    def ram_line(self, ctx, nd):
+        """LiDAR 找門洞（門牆直線上的點沿牆排開，最大的空隙 = 門開了的洞），回傳推門線上的一點（地圖座標，在門牆上）
+        或 (None, None)。laser 要在門洞中心右邊 ram_laser_offset_m（車身左 0.20 / 右 0.17 → 車身中心在 laser 左 0.015）。
+        2026-12-07 Unity（logs/20261207_223606_task3）：照門縫 + 0.38 m 算的線，laser 其實在門洞中心左邊 0.27 m，
+        車身撞左邊門框、在門口被扭 40°。門洞（門框內）約 0.63 m 寬，車寬 0.37，兩邊各只剩約 0.13 m。"""
+        p = self.params
+        pose = ctx.pose()
+        scan = ctx.scan()
+        r = wall_line_ransac(scan, wrap_rad(nd - ctx.heading), float(p["side_wall_tol_deg"]), float(p["side_wall_range_m"]),
+                             min_inliers=int(p["side_wall_min_pts"]))
+        if r is None or pose is None:
+            return None, None
+        dist, normal, _n = r
+        found = doorway_from_scan(scan, dist, normal, float(p["doorway_min_m"]), float(p["doorway_max_m"]))
+        if found is None:
+            ctx.log.warning("  LiDAR 找不到門洞（門牆上 %.2f～%.2f m 寬的空隙）", float(p["doorway_min_m"]), float(p["doorway_max_m"]))
+            return None, None
+        lo, hi = found
+        want = (lo + hi) / 2 - float(p["ram_laser_offset_m"])     # laser 要在 laser 左方 want 的地方
+        ctx.log.info("  門洞：laser 左方 %+.3f ～ %+.3f m（寬 %.2f m，中心 %+.3f）→ laser 要往左移 %+.3f m",
+                     lo, hi, hi - lo, (lo + hi) / 2, want)
+        # 「沿門牆往左」= 法向（laser 座標）轉 +90° 再換到地圖
+        h = ctx.heading
+        lx, ly = -math.sin(h + normal), math.cos(h + normal)
+        px, py = pose.x + want * lx, pose.y + want * ly
+        # 推到門牆上（沿 nd 方向）
+        return px + dist * math.cos(nd), py + dist * math.sin(nd)
+
     def open_wide(self, ctx, attempt):
-        """門鎖開了（門往外轉了幾度）之後，用「手臂」把門推開：
-        門口地上有一條石頭門檻，車子前輪頂到門檻就過不去（2026-12-06 錄影：第 12 次車頭被門檻墊高、卡住），
-        車身最多只能把門推開約 10°，所以：
-        1. 手臂收起來、倒退 wide_back_m；用門旁邊的牆量朝向；轉向推門線上離門牆 wide_stage_m 的點、開過去、轉正
-        2. 沿推門線（門縫左方 wide_gap_m）開到 laser 離門牆 wide_stop_m（前輪剛好在門檻前），再轉正
-        3. 手臂照 wide_arm 一步步往前、往下伸（axis1 變小 = 夾爪往前），把門板往外推
-           每一步用 LiDAR 量門的角度，到 open_target_deg 就停
-        門往外開（遠離車子）、鉸鏈在 y ≈ +0.30：第 7、11、12 次 LiDAR 看到門板整片在牆後面。"""
+        """門鎖開了（門往外轉了幾度）之後，用「車身」衝過門檻把門推開：
+        1. 手臂收起來、倒退 wide_back_m；用門牆（整圈 LiDAR 最長直線）量朝向
+        2. 轉向「推門線上、離門牆 ram_stage_m」的點、開過去、轉正（推門線 = 門縫往把手那側 wide_gap_m ≈ 門中間）
+        3. 沿推門線往前衝，laser 過門牆 ram_past_m 停（門口地上有石頭門檻，慢速前輪可能頂住：2026-12-06 第 12 次）。
+           速度照 ram_speeds 由慢到快試，過了門牆放慢到 ram_after_speed；卡在門牆前才退回起跑點、換快一點再衝
+        4. LiDAR 量門的角度：PDF 沒規定角度；CastleScore 參考值 > 20° / > 65°，目標 open_target_deg
+        （手臂往前伸推門的做法 2026-12-07 Unity 失敗：停在門檻前時夾爪已經頂到牆，手臂動不了，門只到 3～5°）"""
         p = self.params
         target = float(p["open_target_deg"])
         line = ctx.memory.get("door_line")
         if line is None:
             return StepResult.success("沒有記下門牆，跳過推開門")
         fx, fy, nd = line
+        done = ctx.memory.get("door_deg")
+        if done is not None and done == done and done >= target:  # 壓著門把慢慢推就夠了（done == done：不是 nan）
+            self.find_handle_px(ctx, "door_end")
+            return StepResult.success(f"門已經開到 {done:.0f}°（壓著門把慢慢推），不用再衝", door_deg=done)
+        ctx.log.warning("  慢慢推只到 %s → 退回去慢慢衝", f"{done:.0f}°" if done is not None else "量不到")
         tx, ty = -math.sin(nd), math.cos(nd)                   # 沿門牆往左（面向門時）
+        nx, ny = math.cos(nd), math.sin(nd)
         self.arm(ctx, p["arm_look"])
         motion.drive_distance(ctx, -float(p["wide_back_m"]), 0.08, rear_stop_m=0.05)
-        self.square_side(ctx, nd)                              # 先用門旁邊的牆校正朝向估計
-        gap = ctx.memory.get("door_gap_map")
-        if gap is not None:                                    # 推門的線：門縫往左 wide_gap_m
-            x0, y0 = gap[0] + float(p["wide_gap_m"]) * tx, gap[1] + float(p["wide_gap_m"]) * ty
-        else:
+        self.square_side(ctx, nd)                              # 先用門牆校正朝向估計
+        x0, y0 = self.ram_line(ctx, nd)
+        if x0 is None:
+            return StepResult.failure(Fail.NOT_FOUND, "LiDAR 找不到門洞，不衝（避免撞門框）", give_up="abort")
+        stage = float(p["ram_stage_m"])
+        # 由慢到快試（實體車怕撞壞）：卡在門牆前（沒衝過門檻）才退回起跑點、換快一點的速度
+        speeds = [float(v) for v in p["ram_speeds"]]
+        after = float(p["ram_after_speed"])
+
+        def ram_speed_at(along, fast=None):
+            return fast if along < 0.0 else min(fast, after)    # 過了門牆就放慢，免得衝太深
+        ang = None
+        for k, speed in enumerate(speeds):
+            # 起跑點：推門線上、離門牆 stage（繞 laser 轉向 → 直直開過去 → 轉正 → 沿線修左右）
+            gx, gy = x0 - stage * nx, y0 - stage * ny
             pose = ctx.pose()
-            along, lat = motion.line_errors(pose, fx, fy, nd)
-            x0, y0 = fx + lat * tx, fy + lat * ty
-            ctx.log.warning("  沒有門縫位置，沿目前左右位置")
-        # 繞 laser 轉向「推門線上、離門牆 wide_stage_m 的點」→ 直直開過去 → 轉回正對門（drive_line 修大的左右偏差修不完）
-        nx, ny = math.cos(nd), math.sin(nd)
-        stage = float(p["wide_stage_m"])
-        gx, gy = x0 - stage * nx, y0 - stage * ny
-        pose = ctx.pose()
-        dist = math.hypot(gx - pose.x, gy - pose.y)
-        if dist > 0.02:
-            bearing = math.atan2(gy - pose.y, gx - pose.x)
-            turn = math.degrees(wrap_rad(bearing - ctx.heading))
-            ctx.log.info("推開門：先到推門線上離門牆 %.2f m 的點（%.2f m 外，轉 %+.0f°）", stage, dist, turn)
-            motion.spin_about_laser(ctx, turn, float(p["spin_rate_radps"]))
-            motion.drive_distance(ctx, dist, float(p["approach_speed"]), front_stop_m=0.0, low_obstacle=True)
-        self.square_side(ctx, nd)
-        pose = ctx.pose()
-        along, lat = motion.line_errors(pose, x0, y0, nd)
-        stop = -float(p["wide_stop_m"])
-        ctx.log.info("  開到門檻前：離門牆 %.2f → %.2f m（左右偏 %+.3f m）", -along, -stop, lat)
-        if along < stop:
-            r = motion.drive_line(ctx, x0, y0, nd, stop, float(p["approach_speed"]), front_stop_m=-1.0,
-                                  low_obstacle=True)
-            ctx.log.info("  %s", r.short())
-        self.square_side(ctx, nd)
-        ang, n = self.door_angle(ctx)
-        ctx.log.info("  門的角度：%s（%d 點）", f"{ang:.0f}°" if ang is not None else "量不到", n)
-        for pose_ in p["wide_arm"]:
-            if ang is not None and ang >= target:
-                break
-            res = self.arm(ctx, pose_)
-            after = getattr(res, "after", None)
+            dist = math.hypot(gx - pose.x, gy - pose.y)
+            _al, lat0 = motion.line_errors(pose, x0, y0, nd)
+            if dist > 0.03:
+                turn = math.degrees(wrap_rad(math.atan2(gy - pose.y, gx - pose.x) - ctx.heading))
+                if abs(lat0) <= 0.04 and abs(turn) > 100:      # 已經在推門線上、起跑點在正後方：直接倒退
+                    motion.drive_distance(ctx, -dist, 0.08, rear_stop_m=0.05)
+                else:
+                    # 左右差很多：一定要轉過去開（2026-12-07 第 2 次：只倒退沒有橫移，起跑時還偏 0.26 m、撞門框）
+                    ctx.log.info("推開門：先到起跑點（推門線上離門牆 %.2f m，%.2f m 外，轉 %+.0f°）", stage, dist, turn)
+                    motion.spin_about_laser(ctx, turn, float(p["spin_rate_radps"]))
+                    motion.drive_distance(ctx, dist, float(p["approach_speed"]), front_stop_m=0.0, low_obstacle=True)
+            self.square_side(ctx, nd)
+            nx0, ny0 = self.ram_line(ctx, nd)                  # 到起跑點後再量一次門洞（比較近、比較準）
+            if nx0 is not None:
+                x0, y0 = nx0, ny0
+            pose = ctx.pose()
+            along, lat = motion.line_errors(pose, x0, y0, nd)
+            ctx.log.info("  第 %d 次衝門：離門牆 %.2f m、左右偏 %+.3f m，用 %.2f m/s 衝到門牆後 %.2f m",
+                         k + 1, -along, lat, speed, float(p["ram_past_m"]))
+            r = motion.drive_line(ctx, x0, y0, nd, float(p["ram_past_m"]), speed, front_stop_m=-1.0,
+                                  low_obstacle=True, speed_at=lambda a, v=speed: ram_speed_at(a, v))
+            pose = ctx.pose()
+            along, lat = motion.line_errors(pose, x0, y0, nd)
+            ctx.log.info("  %s → laser 在門牆後 %+.2f m（左右偏 %+.3f m）", r.short(), along, lat)
             ang, n = self.door_angle(ctx)
-            ctx.log.info("  手臂 %s（實際 axis1 %s）→ 門的角度：%s（%d 點）", pose_,
-                         f"{after[0]:.1f}" if after else "?", f"{ang:.0f}°" if ang is not None else "量不到", n)
+            ctx.log.info("  門的角度：%s（%d 點）", f"{ang:.0f}°" if ang is not None else "量不到", n)
+            if along > 0.0 or (ang is not None and ang >= target):
+                break                                          # 過了門牆（門被車身推開）
+            if k + 1 < len(speeds):
+                ctx.log.warning("  沒衝過門檻（laser 還在門牆前 %.2f m）→ 退回起跑點，用 %.2f m/s 再衝", -along, speeds[k + 1])
+        self.find_handle_px(ctx, "door_end")                   # 結束時拍一張（存 detect/door_end*.jpg，看門有沒有開）
         if ang is not None and ang >= target:
             return StepResult.success(f"門開到 {ang:.0f}°（目標 {target:.0f}°）", door_deg=ang)
-        ctx.log.warning("⚠ 門的角度 %s，沒確認超過 %.0f° → 請看畫面", f"{ang:.0f}°" if ang is not None else "量不到", target)
+        ctx.log.warning("⚠ 門的角度 %s，沒確認超過 %.0f° → 請看畫面（車身在門口時 LiDAR 常量不到門板）",
+                        f"{ang:.0f}°" if ang is not None else "量不到", target)
         return StepResult.success(f"推開門：門 {ang if ang is not None else float('nan'):.0f}°（未確認）", door_deg=ang)
+
+
+def doorway_from_scan(scan, wall_dist, normal, min_w=0.45, max_w=0.95, inlier_m=0.02, max_lat=1.2):
+    """門牆直線上的 LiDAR 點沿牆（laser 左方 = 正）排開，找寬度在 [min_w, max_w] 之間、離正前方最近的空隙 = 門洞。
+    回傳 (右緣, 左緣)（laser 左方幾公尺）或 None。"""
+    nx, ny = math.cos(normal), math.sin(normal)
+    tx, ty = -ny, nx
+    lat = []
+    for i in scan.valid_indices():
+        a = math.radians(scan.angles_deg[i])
+        px, py = scan.ranges[i] * math.cos(a), scan.ranges[i] * math.sin(a)
+        if abs(px * nx + py * ny - wall_dist) <= inlier_m:
+            v = px * tx + py * ty
+            if abs(v) <= max_lat:
+                lat.append(v)
+    lat.sort()
+    best = None
+    for a, b in zip(lat, lat[1:]):
+        w = b - a
+        if min_w <= w <= max_w:
+            c = abs((a + b) / 2)
+            if best is None or c < best[0]:
+                best = (c, a, b)
+    return None if best is None else (best[1], best[2])
+
+
+def wall_line_ransac(scan, expect_normal_rad, tol_deg=50.0, max_range_m=2.5, inlier_m=0.015, min_inliers=15):
+    """整圈 LiDAR 找點數最多的直線（RANSAC，固定取點組合、結果不隨機）。
+    只考慮「從 laser 指向直線的法向」離 expect_normal_rad ±tol_deg 內的直線。
+    回傳 (laser 到直線的距離 m, 法向角 rad（laser 座標，左正）, 點數) 或 None。"""
+    import numpy as np
+    pts = []
+    for i in scan.valid_indices():
+        if scan.ranges[i] <= max_range_m:
+            a = math.radians(scan.angles_deg[i])
+            pts.append((scan.ranges[i] * math.cos(a), scan.ranges[i] * math.sin(a)))
+    if len(pts) < min_inliers:
+        return None
+    P = np.asarray(pts)
+    n = len(P)
+    best = None
+    tol = math.radians(tol_deg)
+    for gap in (2, 4, 7, 11, 16):                            # 相鄰幾條射線的點兩兩配對成候選直線
+        A, B = P[:-gap], P[gap:]
+        d = B - A
+        L = np.hypot(d[:, 0], d[:, 1])
+        ok = L > 0.03
+        nx, ny = -d[ok, 1] / L[ok], d[ok, 0] / L[ok]         # 單位法向
+        c = nx * A[ok, 0] + ny * A[ok, 1]                     # 直線：nx·x + ny·y = c
+        flip = c < 0
+        nx[flip], ny[flip], c[flip] = -nx[flip], -ny[flip], -c[flip]   # 法向一律從 laser 指向直線
+        ang = np.arctan2(ny, nx)
+        good = np.abs((ang - expect_normal_rad + np.pi) % (2 * np.pi) - np.pi) <= tol
+        if not good.any():
+            continue
+        nx, ny, c = nx[good], ny[good], c[good]
+        res = np.abs(P[:, 0][None, :] * nx[:, None] + P[:, 1][None, :] * ny[:, None] - c[:, None])
+        cnt = (res <= inlier_m).sum(axis=1)
+        k = int(np.argmax(cnt))
+        if best is None or cnt[k] > best[0]:
+            best = (int(cnt[k]), res[k] <= inlier_m)
+    if best is None or best[0] < min_inliers:
+        return None
+    Q = P[best[1]]                                           # 用內點重新擬合（最小平方）
+    m = Q.mean(axis=0)
+    w, v = np.linalg.eigh((Q - m).T @ (Q - m))
+    nx, ny = v[:, 0]
+    c = nx * m[0] + ny * m[1]
+    if c < 0:
+        nx, ny, c = -nx, -ny, -c
+    return float(c), math.atan2(ny, nx), int(best[0])
 
 
 def door_angle_from_points(pts, line, behind_min_m=0.04, width_m=0.8, lateral_m=0.8, inlier_m=0.012):

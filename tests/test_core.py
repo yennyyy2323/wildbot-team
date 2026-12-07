@@ -440,6 +440,42 @@ class CoreTests(unittest.TestCase):
                 self.assertIsNotNone(ang, theta)
                 self.assertAlmostEqual(ang, theta, delta=3, msg=f"θ={theta}")
 
+    def test_wall_line_ransac(self):
+        # 門開了以後量朝向：門牆（兩邊共線）+ 轉開 40° 的門板 + 側牆，整圈 LiDAR 要找到門牆、不被門板騙
+        # （Unity 驗證：logs/20261206_230457_task3 的 27 個掃描，跟真實朝向差 ≤ 0.1°；舊的扇形法差到 150°）
+        from robot import LidarScan
+        from tasks.task3_door import wall_line_ransac
+        self.robot = FakeRobot(walls=UNITY_LIKE_WALLS[:4], start=(1.416, 1.648, math.pi))   # tearDown 要關
+
+        def seg_hit(ox, oy, dx, dy, a, b):
+            ex, ey = b[0] - a[0], b[1] - a[1]
+            den = dx * ey - dy * ex
+            if abs(den) < 1e-12:
+                return None
+            t = ((a[0] - ox) * ey - (a[1] - oy) * ex) / den
+            u = ((a[0] - ox) * dy - (a[1] - oy) * dx) / den
+            return t if t > 0 and 0 <= u <= 1 else None
+
+        for heading_deg in (0.0, -40.0, 25.0):
+            h = math.radians(heading_deg)
+            # 世界：門牆 x = 0.45（法向 +x），門在 y −0.5～+0.3（鉸鏈 +0.3）往外轉 40°，兩側牆 y = ±1.5
+            hinge = (0.45, 0.3)
+            tip = (0.45 + 0.8 * math.sin(math.radians(40)), 0.3 - 0.8 * math.cos(math.radians(40)))
+            segs = [((0.45, 0.3), (0.45, 1.5)), ((0.45, -0.5), (0.45, -1.5)), (hinge, tip),
+                    ((0.45, 1.5), (-1.0, 1.5)), ((0.45, -1.5), (-1.0, -1.5))]
+            ranges, hits, angs = [], [], []
+            for k in range(180):
+                a = -180 + 2 * k
+                wa = h + math.radians(a)
+                ts = [t for sg in segs if (t := seg_hit(0, 0, math.cos(wa), math.sin(wa), *sg)) is not None]
+                r = min(ts) if ts else 10.0
+                ranges.append(r); hits.append(bool(ts)); angs.append(float(a))
+            scan = LidarScan(0.0, 0, ranges, hits, angs, angs, 0.05, 10.0)
+            expect = -h + math.radians(8)                          # 估計朝向差 8°
+            dist, normal, n = wall_line_ransac(scan, expect, 45, 2.5)
+            self.assertAlmostEqual(dist, 0.45, delta=0.01)
+            self.assertAlmostEqual(math.degrees(-normal), heading_deg, delta=0.5)
+
     def test_task3_press_runs(self):
         # 任務 3 壓門把 + 邊壓邊推：假場地沒有門，門不會開 → 換 press_variants 重試 → 放棄（ABORTED）。
         # 重點是 aim / press 的每個分支都真的跑到（2026-12-06 曾經少了函式，在 Unity 才當掉）

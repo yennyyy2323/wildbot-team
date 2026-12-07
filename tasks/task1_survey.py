@@ -196,15 +196,36 @@ class Task1Survey(Task1Panda):
     # ---------- 選巡視點 / 開過去 ----------
     def passable(self, escape=True, here=None):
         """可以走的格子。escape：起點附近放寬淨空；here：車子現在的位置附近也放寬
-        （開到邊緣、或新看到的障礙物 / 熊貓讓淨空變小時，車子才離得開）。"""
+        （開到邊緣、或新看到的障礙物 / 熊貓讓淨空變小時，車子才離得開）。
+        淨空用 drive_clear(here)：平常 drive_clear_m；從這裡回不了起點時才放寬（drive_clear_fallback_m）。"""
         sp = self.sp
+        clear = self.drive_clear(here) if here is not None else float(sp["drive_clear_m"])
         esc = []
         if escape:
             h = self.ctx.home
             esc.append((h.x, h.y, float(sp["escape_radius_m"]), float(sp["escape_clear_m"])))
         if here is not None:
             esc.append((here[0], here[1], float(sp["here_radius_m"]), float(sp["escape_clear_m"])))
-        return self.map.passable(float(sp["drive_clear_m"]), esc or None)
+        return self.map.passable(clear, esc or None)
+
+    def drive_clear(self, here):
+        """要離障礙物多遠才算可以走：先用 drive_clear_m，從 here 規劃不回起點就依序放寬 drive_clear_fallback_m。
+        2026-12-07 Unity（logs/20261207_214459_survey）：車子開進西南邊之後才看到場地中間的熊貓，
+        熊貓和骰子 A 之間只剩約 0.70 m（0.36 兩邊要 0.72）→ 回起點、去東北邊都找不到路，紫熊貓沒巡到、回不了家。
+        用存下的 LiDAR 重建地圖：0.34 就有路（路上最小淨空 0.35）。"""
+        sp = self.sp
+        h = self.ctx.home
+        hi, hj = self.map.cell(h.x, h.y)
+        for k, c in enumerate([float(sp["drive_clear_m"])] + [float(v) for v in sp.get("drive_clear_fallback_m") or []]):
+            esc = [(h.x, h.y, float(sp["escape_radius_m"]), float(sp["escape_clear_m"])),
+                   (here[0], here[1], float(sp["here_radius_m"]), float(sp["escape_clear_m"]))]
+            dist, _ = self.map.plan(here, self.map.passable(c, esc))
+            if math.isfinite(dist[hi, hj]):
+                if k > 0 and getattr(self, "_relaxed", None) != c:
+                    self.ctx.log.warning("  淨空 %.2f m 回不了起點（通道被熊貓 / 障礙物擋窄）→ 放寬到 %.2f m", float(sp["drive_clear_m"]), c)
+                self._relaxed = c if k > 0 else None
+                return c
+        return float(sp["drive_clear_m"])
 
     def choose_viewpoint(self, ctx, pose):
         """挑下一個巡視點 → (x, y, 新看到面積, 路徑長) 或 None（沒有值得去的地方了）。"""
